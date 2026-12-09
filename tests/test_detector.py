@@ -1,0 +1,250 @@
+"""IntegratingDetector: gain provenance, calculator inverse and base contract."""
+
+import ineedvalidation as vv
+import jax.numpy as jnp
+import numpy as np
+import optixstuff as ox
+import pytest
+from hwoutils.constants import arcsec2rad
+from hwoutils.conversions import jy_to_photons_per_nm_per_m2
+from hwoutils.provenance import StampMismatchError
+from hwoutils.testing import ulps
+from optixstuff import FramePlan, Rates
+
+from chargedup import IntegratingDetector, InterpixelCapacitance
+
+PIXEL_ARCSEC = 0.02
+OMEGA_SR = (PIXEL_ARCSEC * arcsec2rad) ** 2
+BAND = ox.Band(400.0, 800.0)
+NODES = np.array([[420.0, 520.0, 700.0]])
+WEIGHTS = np.array([[50.0, 120.0, 90.0]])
+TAU = np.array(
+    [0.8, 0.5, 0.35]
+)  # throughput at the nodes: unequal, so QE and tau cannot cancel
+QE_AT_NODES = np.array([0.55, 0.9, 0.7])
+FRACTION = np.array(
+    [0.7, 0.8, 0.9]
+)  # encircled fraction in the finite reference aperture
+MODE = "slow-9"
+ELECTRONS = 391.0  # one second of the pixel under test
+
+
+def _detector(gain, **kwargs):
+    return IntegratingDetector(
+        pixel_scale_arcsec=PIXEL_ARCSEC,
+        shape=(4, 4),
+        gain_e_per_dn=gain,
+        readout_mode=MODE,
+        **kwargs,
+    )
+
+
+def _zero_point(gain, *, finite):
+    """Header calibration at a fixed electron yield: the PHOTMJSR follows the gain.
+
+    The infinite-aperture rate and the encircled fraction come from primitives (the
+    node response, the quadrature and the reference fractions), and the zero point
+    must agree with them or the build refuses.
+    """
+    response = TAU * QE_AT_NODES
+    photons = np.asarray(jy_to_photons_per_nm_per_m2(1.0, NODES[0]))
+    r_inf = float(np.sum(photons * response * WEIGHTS[0]))
+    fraction = FRACTION if finite else np.ones(3)
+    encircled = float(np.sum(photons * response * WEIGHTS[0] * fraction) / r_inf)
+    aperture = ox.ReferenceAperture(
+        kind="circular" if finite else "infinite",
+        radius_arcsec=0.1 if finite else None,
+        annulus_arcsec=None,
+        configuration="cfg",
+    )
+    data_scale = 1e-6 / (r_inf * OMEGA_SR)  # MJy/sr per electron/s per pixel
+    zero_point = ox.ZeroPoint.build(
+        band=BAND,
+        aperture=aperture,
+        nodes_nm=NODES[0],
+        weights_nm=WEIGHTS[0],
+        response=response,
+        reference_node_fractions=fraction,
+        pixel_solid_angle_sr=OMEGA_SR,
+        electron_rate_per_jy_infinite=r_inf,
+        photmjsr=data_scale * gain,
+        gain=gain,
+        encircled_fraction=encircled,
+        readout=MODE,
+    )
+    return zero_point, data_scale
+
+
+@vv.case("detector-gain", "code-verification")
+@pytest.mark.parametrize("finite", [False, True], ids=["infinite", "finite"])
+def test_t3_gain_provenance_and_both_routes(finite, precision):
+    """T3: 391 electrons are 230 and 170 counts at gains 1.7 and 2.3, on both routes.
+
+    The electron yield is fixed and the PHOTMJSR is rebuilt with the gain, so the
+    calibrated surface brightness must not move while the counts do. Q=3 nodes
+    with unequal throughput, a QE curve and a finite-aperture fraction keep any of
+    them from cancelling. Expected values are 391 / gain and 391 * data_scale
+    from primitives; tolerance 8 ulps (a division and a product).
+
+    Fails if the gain is applied twice (135 and 74 counts), omitted (391), applied
+    to the variance once (variance over mean is 1 / gain, not 1 / gain squared), or
+    if a zero point stamped with another gain or readout is accepted.
+
+    Args:
+        finite: Whether the reference aperture is finite.
+        precision: Active floating-point dtype.
+    """
+    counts = []
+    for gain in (1.7, 2.3):
+        zero_point, data_scale = _zero_point(gain, finite=finite)
+        detector = _detector(gain)
+        detector.check_zero_point(zero_point)
+        dn = float(detector.electrons_to_dn(ELECTRONS))
+        np.testing.assert_allclose(dn, ELECTRONS / gain, rtol=ulps(8, 1.0), atol=0)
+        np.testing.assert_allclose(
+            float(detector.dn_to_electrons(dn)), ELECTRONS, rtol=ulps(8, 1.0), atol=0
+        )
+        surface = float(zero_point.to_data(ELECTRONS))
+        np.testing.assert_allclose(
+            surface, ELECTRONS * data_scale, rtol=ulps(8, 1.0), atol=0
+        )
+        # The header route: counts times PHOTMJSR give the same surface brightness.
+        np.testing.assert_allclose(
+            dn * float(zero_point.data_per_electron_rate * gain),
+            surface,
+            rtol=ulps(8, 1.0),
+            atol=0,
+        )
+        counts.append(dn)
+        assert abs(dn - ELECTRONS / gain / gain) > 50  # the twice-applied mutant is far
+        assert abs(dn - ELECTRONS) > 100  # the omitted mutant is far
+        with pytest.raises(StampMismatchError):
+            _detector(gain * 1.01).check_zero_point(zero_point)
+    np.testing.assert_allclose(counts, [230.0, 170.0], rtol=ulps(8, 1.0), atol=0)
+
+
+@vv.case("detector-gain", "code-verification")
+def test_t3_readout_stamp_and_variance_in_counts(precision):
+    """Gain acts on integrated counts: the variance converts by the gain squared.
+
+    A Poisson pixel of 391 electrons has variance 391; in counts, mean 391 / g and
+    variance 391 / g**2, so variance over mean is 1 / g. Tolerance 16 ulps (the
+    moment arithmetic of one frame). A readout label that differs from the stamp is
+    refused.
+
+    Fails if the variance is divided by the gain once (ratio 1, not 1 / g).
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    gain = 2.3
+    detector = _detector(gain)
+    zero_point, _ = _zero_point(gain, finite=False)
+    rates = Rates(
+        (BAND,), "electron", planet=jnp.full((1, 4, 4), ELECTRONS, dtype=precision)
+    )
+    mean, var = detector.mean_and_variance(rates, FramePlan(1.0, 1))
+    np.testing.assert_allclose(mean, ELECTRONS, rtol=ulps(16, 1.0), atol=0)
+    np.testing.assert_allclose(var, ELECTRONS, rtol=ulps(16, 1.0), atol=0)
+    mean_dn = detector.electrons_to_dn(mean)
+    var_dn = detector.electrons_to_dn(detector.electrons_to_dn(var))  # gain squared
+    np.testing.assert_allclose(var_dn / mean_dn, 1 / gain, rtol=ulps(16, 1.0), atol=0)
+    assert abs(float((detector.electrons_to_dn(var) / mean_dn)[0, 0, 0]) - 1.0) < 1e-6
+    wrong = IntegratingDetector(
+        pixel_scale_arcsec=PIXEL_ARCSEC,
+        shape=(4, 4),
+        gain_e_per_dn=gain,
+        readout_mode="fast-1",
+    )
+    with pytest.raises(StampMismatchError):
+        wrong.check_zero_point(zero_point)
+
+
+@vv.case("detector-exposure-time", "code-verification")
+def test_t4_exposure_time_inverse_with_read_noise(precision):
+    """T4: 2 e/s, 10 s frames, read noise 5 e: S/N 7 needs 55.125 s, six whole frames.
+
+    ``t = S^2 b / (p^2 - S^2 f2)`` with the planet shot noise ``p`` per second
+    and the read variance ``n r^2 / T`` per second: 49 * (2 + 2.5) / 4. Tolerance
+    16 ulps (closed form). Five frames reach S/N 6.7 and six reach 7.3.
+
+    Fails if read noise is left out of the aperture variance (24.5 s) or accrues
+    per second instead of per frame (the answer moves by the frame time).
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    detector = _detector(2.0, read_noise_e_rms=5.0)
+    rates = Rates(
+        (BAND,),
+        "electron",
+        planet=jnp.full((1,), 2.0, dtype=precision),
+        n_pix=1,
+    )
+    kwargs = dict(
+        frame_time_s=10.0,
+        post_processing=ox.PostProcessing(background_variance_factor=1.0),
+    )
+    solved = ox.exposure_time(rates, detector, 7.0, **kwargs)
+    np.testing.assert_allclose(solved.time_s, 55.125, rtol=ulps(16, 1.0), atol=0)
+    five = float(ox.snr(rates, detector, 50.0, **kwargs)[0])
+    six = float(ox.snr(rates, detector, 60.0, **kwargs)[0])
+    assert five < 7.0 < six
+    np.testing.assert_allclose(five**2, 10000.0 / 225.0, rtol=1e-5)
+    quiet = _detector(2.0, read_noise_e_rms=0.0)
+    assert (
+        abs(float(ox.exposure_time(rates, quiet, 7.0, **kwargs).time_s[0]) - 24.5)
+        < 1e-3
+    )
+
+
+@pytest.mark.parametrize("what", ["flat", "ipc"])
+def test_aperture_rates_refused_with_flat_or_coupling(what, precision):
+    """Aperture rates cannot carry a per-pixel flat or the weights K^T w, so they raise.
+
+    Fails if the detector silently ignores the flat or the coupling for an
+    aperture sum.
+
+    Args:
+        what: Which per-pixel effect is installed.
+        precision: Active floating-point dtype.
+    """
+    kwargs = (
+        dict(flat=jnp.ones((4, 4)))
+        if what == "flat"
+        else dict(ipc=InterpixelCapacitance(jnp.zeros((3, 3)).at[0, 1].set(0.02)))
+    )
+    detector = _detector(1.0, **kwargs)
+    rates = Rates(
+        (BAND,), "electron", planet=jnp.full((1,), 2.0, dtype=precision), n_pix=1
+    )
+    with pytest.raises(ValueError, match="aperture rates"):
+        detector.mean_and_variance(rates, FramePlan(1.0, 1))
+
+
+def test_plain_detector_matches_the_optixstuff_head(precision):
+    """With no response, flat or coupling the moments equal ``optixstuff.Detector``.
+
+    The integrating detector adds effects; with none installed it must not move
+    the numbers of the base detector. Tolerance 4 ulps (the same arithmetic).
+
+    Fails if the readout, flat or coupling path changes the unit case.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    kwargs = dict(
+        pixel_scale_arcsec=PIXEL_ARCSEC,
+        shape=(4, 4),
+        read_noise_e_rms=3.0,
+        dark_current_e_per_pixel_s=0.05,
+        clock_induced_charge_e_per_pixel_frame=0.01,
+        excess_noise_factor_sq=1.3,
+    )
+    plan = FramePlan(5.0, 4)
+    rate = jnp.asarray(np.linspace(0.5, 9.0, 16).reshape(1, 4, 4), dtype=precision)
+    rates = Rates((BAND,), "electron", planet=rate)
+    mine = IntegratingDetector(**kwargs).mean_and_variance(rates, plan)
+    base = ox.Detector(**kwargs).mean_and_variance(rates, plan)
+    for a, b in zip(mine, base, strict=True):
+        np.testing.assert_allclose(a, b, rtol=ulps(4, 1.0), atol=0)

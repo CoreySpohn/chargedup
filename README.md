@@ -12,7 +12,7 @@
 
 **chargedup** is detector physics for coronagraph simulation: pixel response, inter-pixel capacitance, flat field, gain and readout, written in JAX and Equinox. The concrete detectors build on the `AbstractDetector` contract from [optixstuff](https://github.com/CoreySpohn/optixstuff).
 
-The package is a scaffold. It has no detector models yet.
+`IntegratingDetector` collects an optical field over the pixels (box and charge diffusion as one Fourier multiplier on the band-limited oversampled intensity), then applies the flat, inter-pixel capacitance, read noise and gain in a fixed order, with the exact marginal variance and correlated draws. `CoaddedReadout` is the readout law of a sum of whole frames.
 
 ## Installation
 
