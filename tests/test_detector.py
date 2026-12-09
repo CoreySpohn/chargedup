@@ -11,7 +11,7 @@ from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 from optixstuff import FramePlan, Rates
 
-from chargedup import IntegratingDetector, InterpixelCapacitance
+from chargedup import IntegratingDetector, InterpixelCapacitance, RampReadout
 
 PIXEL_ARCSEC = 0.02
 OMEGA_SR = (PIXEL_ARCSEC * arcsec2rad) ** 2
@@ -25,7 +25,7 @@ QE_AT_NODES = np.array([0.55, 0.9, 0.7])
 FRACTION = np.array(
     [0.7, 0.8, 0.9]
 )  # encircled fraction in the finite reference aperture
-MODE = "slow-9"
+MODE = "coadded"  # the label of the default readout
 ELECTRONS = 391.0  # one second of the pixel under test
 
 
@@ -34,7 +34,6 @@ def _detector(gain, **kwargs):
         pixel_scale_arcsec=PIXEL_ARCSEC,
         shape=(4, 4),
         gain_e_per_dn=gain,
-        readout_mode=MODE,
         **kwargs,
     )
 
@@ -68,7 +67,7 @@ def _zero_point(gain, *, finite):
         pixel_solid_angle_sr=OMEGA_SR,
         electron_rate_per_jy_infinite=r_inf,
         photmjsr=data_scale * gain,
-        gain=gain,
+        gain=float(_detector(gain).gain_e_per_dn),  # as the builder passes it
         encircled_fraction=encircled,
         readout=MODE,
     )
@@ -99,11 +98,7 @@ def test_t3_gain_provenance_and_both_routes(finite, precision):
         zero_point, data_scale = _zero_point(gain, finite=finite)
         detector = _detector(gain)
         detector.check_zero_point(zero_point)
-        dn = float(detector.electrons_to_dn(ELECTRONS))
-        np.testing.assert_allclose(dn, ELECTRONS / gain, rtol=ulps(8, 1.0), atol=0)
-        np.testing.assert_allclose(
-            float(detector.dn_to_electrons(dn)), ELECTRONS, rtol=ulps(8, 1.0), atol=0
-        )
+        dn = ELECTRONS / float(detector.gain_e_per_dn)
         surface = float(zero_point.to_data(ELECTRONS))
         np.testing.assert_allclose(
             surface, ELECTRONS * data_scale, rtol=ulps(8, 1.0), atol=0
@@ -146,16 +141,11 @@ def test_t3_readout_stamp_and_variance_in_counts(precision):
     mean, var = detector.mean_and_variance(rates, FramePlan(1.0, 1))
     np.testing.assert_allclose(mean, ELECTRONS, rtol=ulps(16, 1.0), atol=0)
     np.testing.assert_allclose(var, ELECTRONS, rtol=ulps(16, 1.0), atol=0)
-    mean_dn = detector.electrons_to_dn(mean)
-    var_dn = detector.electrons_to_dn(detector.electrons_to_dn(var))  # gain squared
+    mean_dn = mean / gain
+    var_dn = var / gain**2
     np.testing.assert_allclose(var_dn / mean_dn, 1 / gain, rtol=ulps(16, 1.0), atol=0)
-    assert abs(float((detector.electrons_to_dn(var) / mean_dn)[0, 0, 0]) - 1.0) < 1e-6
-    wrong = IntegratingDetector(
-        pixel_scale_arcsec=PIXEL_ARCSEC,
-        shape=(4, 4),
-        gain_e_per_dn=gain,
-        readout_mode="fast-1",
-    )
+    assert abs(float((var / gain / mean_dn)[0, 0, 0]) - 1.0) < 1e-6
+    wrong = _detector(gain, readout=RampReadout(3))
     with pytest.raises(StampMismatchError):
         wrong.check_zero_point(zero_point)
 
@@ -200,10 +190,14 @@ def test_t4_exposure_time_inverse_with_read_noise(precision):
 
 @pytest.mark.parametrize("what", ["flat", "ipc"])
 def test_aperture_rates_refused_with_flat_or_coupling(what, precision):
-    """Aperture rates cannot carry a per-pixel flat or the weights K^T w, so they raise.
+    """A flat or a coupling makes the detector not aperture-reducible.
 
-    Fails if the detector silently ignores the flat or the coupling for an
-    aperture sum.
+    The calculator then refuses it.
+
+    Aperture rates cannot carry a per-pixel flat or the weights K^T w.
+
+    Fails if the detector advertises aperture sums while a flat or a coupling is
+    installed, or stops advertising them without either.
 
     Args:
         what: Which per-pixel effect is installed.
@@ -218,8 +212,16 @@ def test_aperture_rates_refused_with_flat_or_coupling(what, precision):
     rates = Rates(
         (BAND,), "electron", planet=jnp.full((1,), 2.0, dtype=precision), n_pix=1
     )
-    with pytest.raises(ValueError, match="aperture rates"):
-        detector.mean_and_variance(rates, FramePlan(1.0, 1))
+    assert _detector(1.0).aperture_reducible
+    assert not detector.aperture_reducible
+    with pytest.raises(ValueError, match="aperture_reducible"):
+        ox.exposure_time(
+            rates,
+            detector,
+            7.0,
+            frame_time_s=10.0,
+            post_processing=ox.PostProcessing(background_variance_factor=1.0),
+        )
 
 
 def test_plain_detector_matches_the_optixstuff_head(precision):

@@ -10,17 +10,14 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
 from jaxtyping import Array
-from optixstuff import Detector, FramePlan, Rates, moment_rate
-
-
-def _per_band(value: Array, like: Array) -> Array:
-    """Align a scalar or ``(W,)`` plan field with an array whose axis zero is band."""
-    value = jnp.asarray(value, dtype=like.dtype)
-    return (
-        value.reshape(value.shape + (1,) * (like.ndim - value.ndim))
-        if value.ndim
-        else value
-    )
+from optixstuff import (
+    FramePlan,
+    Rates,
+    align_band,
+    coadded_draw,
+    coadded_moments,
+    moment_rate,
+)
 
 
 class AbstractReadout(eqx.Module):
@@ -41,6 +38,11 @@ class AbstractReadout(eqx.Module):
     """
 
     aperture_reducible: ClassVar[bool] = False
+
+    @property
+    @abc.abstractmethod
+    def label(self) -> str:
+        """Static name of the readout configuration, stamped beside the gain."""
 
     def check_detector(self, *, cic, excess) -> None:
         """Refuse noise settings this law does not model; the default accepts all.
@@ -117,9 +119,9 @@ class AbstractReadout(eqx.Module):
 class CoaddedReadout(AbstractReadout):
     """Independent frames summed: Poisson shot, dark, CIC and per-frame read noise.
 
-    This is the electron law of ``optixstuff.Detector``, reused as it stands:
-    the charge is the detector law with the read noise switched off, so the two
-    never drift apart. The variance of the charge is F2 times its mean. Read
+    This is the electron law of ``optixstuff.Detector``, reused as it stands
+    (``coadded_moments`` and ``coadded_draw`` with the read noise switched off),
+    so the two never drift apart. The variance of the charge is F2 times its mean. Read
     noise adds ``n_frames * read**2``.
 
     Attributes:
@@ -128,29 +130,29 @@ class CoaddedReadout(AbstractReadout):
 
     aperture_reducible: ClassVar[bool] = True
 
-    @staticmethod
-    def _law(dark, cic, excess) -> Detector:
-        """The optixstuff frame law with every term but the charge switched off."""
-        return Detector(
-            pixel_scale_arcsec=1.0,
-            shape=(1, 1),
-            qe=None,
-            dark_current_e_per_pixel_s=dark,
-            clock_induced_charge_e_per_pixel_frame=cic,
-            excess_noise_factor_sq=excess,
-        )
+    @property
+    @override
+    def label(self) -> str:
+        return "coadded"
 
     @override
     def charge_moments(self, rates, plan, *, dark, cic, excess):
-        return self._law(dark, cic, excess).mean_and_variance(rates, plan)
+        return coadded_moments(rates, plan, dark=dark, cic=cic, read=0.0, excess=excess)
 
     @override
     def draw_charge(self, key, rates, plan, *, dark, cic, excess):
-        return self._law(dark, cic, excess).draw(key, rates, plan)
+        return coadded_draw(
+            key, rates, plan, dark=dark, cic=cic, read=0.0, excess=excess
+        )
 
     @override
     def read_variance(self, plan, like, read):
-        return _per_band(plan.n_frames, like) * jnp.asarray(read, dtype=like.dtype) ** 2
+        return _frames(plan.n_frames, like) * jnp.asarray(read, dtype=like.dtype) ** 2
+
+
+def _frames(value, like: Array) -> Array:
+    """A scalar or ``(W,)`` plan field aligned with ``like`` and cast to its dtype."""
+    return align_band(jnp.asarray(value, dtype=like.dtype), like.ndim)
 
 
 @functools.cache
@@ -263,6 +265,11 @@ class RampReadout(AbstractReadout):
         """Effective integration time of one ramp in detector frames."""
         return (self.n_groups - 1) * (self.n_frames_per_group + self.n_drops)
 
+    @property
+    @override
+    def label(self) -> str:
+        return f"ramp-g{self.n_groups}-f{self.n_frames_per_group}-d{self.n_drops}"
+
     def _coefficients(self):
         return _ramp_weights(self.n_groups, self.n_frames_per_group, self.n_drops)
 
@@ -284,19 +291,16 @@ class RampReadout(AbstractReadout):
 
     def _times(self, plan: FramePlan, like: Array) -> tuple[Array, Array, Array]:
         """Detector frame time, integration count and effective time (s), per band."""
-        frame_time = _per_band(plan.frame_time_s, like) / self.frames_per_ramp
-        count = _per_band(plan.n_frames, like)
+        frame_time = _frames(plan.frame_time_s, like) / self.frames_per_ramp
+        count = _frames(plan.n_frames, like)
         return frame_time, count, self.effective_frames * frame_time
 
-    def _rate(self, rates: Rates, dark, like_dtype) -> Array:
-        return moment_rate(rates, dtype=like_dtype) + jnp.asarray(
-            dark, dtype=like_dtype
-        )
+    def _rate(self, rates: Rates, dark) -> Array:
+        return moment_rate(rates) + jnp.asarray(dark)
 
     @override
     def charge_moments(self, rates, plan, *, dark, cic, excess):
-        self.check_detector(cic=cic, excess=excess)
-        rate = self._rate(rates, dark, None)
+        rate = self._rate(rates, dark)
         frame_time, count, effective = self._times(plan, rate)
         mean = rate * effective * count
         _, shot_term, _ = self._coefficients()
@@ -305,8 +309,7 @@ class RampReadout(AbstractReadout):
 
     @override
     def draw_charge(self, key, rates, plan, *, dark, cic, excess):
-        self.check_detector(cic=cic, excess=excess)
-        rate = jnp.maximum(self._rate(rates, dark, None), 0.0)
+        rate = jnp.maximum(self._rate(rates, dark), 0.0)
         frame_time, count, _ = self._times(plan, rate)
         coefficients = jnp.asarray(self._coefficients()[0], dtype=rate.dtype)
         # Integrations are independent, so the increment of a frame summed over
@@ -321,7 +324,7 @@ class RampReadout(AbstractReadout):
 
     @override
     def read_variance(self, plan, like, read):
-        count = _per_band(plan.n_frames, like)
+        count = _frames(plan.n_frames, like)
         _, _, read_term = self._coefficients()
         return (
             (self.effective_frames**2)

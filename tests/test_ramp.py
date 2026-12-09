@@ -299,9 +299,17 @@ def test_ramp_refuses_what_it_does_not_model(precision):
             excess_noise_factor_sq=1.2,
             readout=RampReadout(3),
         )
-    aperture = Rates((BAND,), "electron", planet=jnp.ones((1,)), n_pix=jnp.ones((1,)))
-    with pytest.raises(ValueError, match="co-added"):
-        _detector((3, 1, 0)).mean_and_variance(aperture, FramePlan(30.0, 1))
+    aperture = Rates((BAND,), "electron", planet=jnp.ones((1,)), n_pix=1)
+    ramp = _detector((3, 1, 0))
+    assert not ramp.aperture_reducible
+    with pytest.raises(ValueError, match="aperture_reducible"):
+        ox.exposure_time(
+            aperture,
+            ramp,
+            7.0,
+            frame_time_s=30.0,
+            post_processing=ox.PostProcessing(background_variance_factor=1.0),
+        )
 
 
 @vv.case("detector-ramp", "code-verification")

@@ -249,7 +249,7 @@ def test_t7_gradients_reach_the_coupling_flat_and_gain(precision):
     def moments(taps, flat, gain):
         detector = build(taps, flat, gain)
         mean, var = detector.mean_and_variance(rates, plan)
-        return detector.electrons_to_dn(mean).sum(), (var / gain**2).sum()
+        return (mean / gain).sum(), (var / gain**2).sum()
 
     taps0 = jnp.asarray(TAPS)
     args = (taps0, flat0, jnp.asarray(1.5))
@@ -263,3 +263,10 @@ def test_t7_gradients_reach_the_coupling_flat_and_gain(precision):
         lambda t: moments(jax.lax.stop_gradient(t), flat0, args[2])[0]
     )(taps0)
     assert float(jnp.max(jnp.abs(stopped))) == 0.0
+
+
+def test_coupling_needs_per_pixel_rates():
+    """Fails if a coupling acts on rates with no spatial layout (an aperture sum)."""
+    ipc = InterpixelCapacitance(jnp.zeros((3, 3)).at[0, 1].set(0.02))
+    with pytest.raises(ValueError, match="per-pixel rates"):
+        ipc.couple(jnp.ones(3))

@@ -100,33 +100,66 @@ class ChargeResponse(eqx.Module):
     The response is defined in pixel-index coordinates, so it is separable on a
     sheared sky grid. The multiplier acts on the density of a band-limited
     field; it has unit DC and is real and even, so it moves no flux and no
-    centroid. A measured intra-pixel map is not part of the first version. It
-    is not :class:`optixstuff.PixelResponse`, the scalar-frame form with its
-    width in pixels.
+    centroid. A measured intra-pixel map is not part of the first version.
 
     Attributes:
         diffusion_sigma_um: Gaussian charge-diffusion width in micrometres, a fit
             leaf. Zero leaves the bare pixel box.
+        max_sigma_um: Static upper bound on the width, in micrometres. It sizes
+            the detector's ``margin_px`` so the margin is static under ``jit``
+            and ``grad``; a width above it raises in ``multiplier``, also under
+            ``jit``.
         achromatic: The response does not depend on wavelength, so it commutes
             with the weighted sum over nodes.
     """
 
     diffusion_sigma_um: Array = eqx.field(converter=as_float_leaf)
+    max_sigma_um: float = eqx.field(static=True)
     achromatic: ClassVar[bool] = True
 
-    def __check_init__(self):
-        """Validate the width.
+    def __init__(self, diffusion_sigma_um, max_sigma_um: float | None = None):
+        """Store the width and its bound.
+
+        Args:
+            diffusion_sigma_um: Charge-diffusion width in micrometres.
+            max_sigma_um: Upper bound on the width in micrometres; defaults to
+                the width itself, which needs a concrete width.
 
         Raises:
-            ValueError: If the width is not a finite nonnegative scalar.
+            ValueError: If the width is traced and no bound is given (the margin
+                is static and cannot be read from a traced width).
+        """
+        sigma = as_float_leaf(diffusion_sigma_um)
+        if max_sigma_um is None:
+            if not is_concrete(sigma):
+                raise ValueError(
+                    "a traced diffusion width needs max_sigma_um: the margin is "
+                    "static and cannot be read from a traced width"
+                )
+            max_sigma_um = float(sigma)
+        self.diffusion_sigma_um = sigma
+        self.max_sigma_um = float(max_sigma_um)
+
+    def __check_init__(self):
+        """Validate the width and its bound (invariant).
+
+        Raises:
+            ValueError: If the width is not a finite nonnegative scalar, the bound
+                is not finite and nonnegative, or a concrete width exceeds it.
         """
         sigma = self.diffusion_sigma_um
         if sigma.shape != ():
             raise ValueError("diffusion_sigma_um must be a scalar")
+        if not math.isfinite(self.max_sigma_um) or self.max_sigma_um < 0:
+            raise ValueError("max_sigma_um must be finite and non-negative")
         if is_concrete(sigma):
             width = float(sigma)
             if not math.isfinite(width) or width < 0:
                 raise ValueError("diffusion_sigma_um must be finite and non-negative")
+            if width > self.max_sigma_um:
+                raise ValueError(
+                    "diffusion_sigma_um exceeds max_sigma_um, which sizes the margin"
+                )
 
     def multiplier(
         self,
@@ -145,7 +178,12 @@ class ChargeResponse(eqx.Module):
         Returns:
             The multiplier on the ``(len(freq_y), len(freq_x))`` frequency grid.
         """
-        sigma = self.diffusion_sigma_um
+        sigma = eqx.error_if(
+            self.diffusion_sigma_um,
+            self.diffusion_sigma_um > self.max_sigma_um,
+            "diffusion_sigma_um exceeds max_sigma_um: the margin is too small "
+            "for this width",
+        )
         fx = jnp.asarray(freq_x, dtype=sigma.dtype)
         fy = jnp.asarray(freq_y, dtype=sigma.dtype)
         sx, sy = (sigma / pitch for pitch in pixel_pitch_um)
@@ -155,7 +193,7 @@ class ChargeResponse(eqx.Module):
 
 
 def diffusion_margin_px(
-    max_diffusion_sigma_um: float, pixel_pitch_um: tuple[float, float]
+    max_sigma_um: float, pixel_pitch_um: tuple[float, float]
 ) -> int:
     """Native pixels of real field to carry beyond a crop for a width bound.
 
@@ -163,7 +201,7 @@ def diffusion_margin_px(
     the fitted leaf, so it sizes a grid under ``jit`` and ``grad``.
 
     Args:
-        max_diffusion_sigma_um: Upper bound on ``diffusion_sigma_um``, in micrometres.
+        max_sigma_um: Upper bound on the diffusion width, in micrometres.
         pixel_pitch_um: Physical pixel pitch ``(x, y)`` in micrometres.
 
     Returns:
@@ -172,9 +210,9 @@ def diffusion_margin_px(
     Raises:
         ValueError: If the bound is negative or not finite.
     """
-    bound = float(max_diffusion_sigma_um)
+    bound = float(max_sigma_um)
     if not math.isfinite(bound) or bound < 0:
-        raise ValueError("max_diffusion_sigma_um must be finite and non-negative")
+        raise ValueError("max_sigma_um must be finite and non-negative")
     widest = max(bound / p for p in pixel_pitch_um)
     return math.ceil(DIFFUSION_MARGIN_WIDTHS * widest)
 

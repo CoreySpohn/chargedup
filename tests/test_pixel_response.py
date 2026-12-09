@@ -9,9 +9,9 @@ import pytest
 from hwoutils.testing import ulps
 from optixstuff import Image, Measure, PixelGrid
 
-import chargedup
-from chargedup import ChargeResponse, sample_pixels
+from chargedup import ChargeResponse
 from chargedup import response as response_module
+from chargedup.response import sample_pixels
 
 AREA_BASIS = (0.031, 0.047)  # native pixel size, arcsec: anisotropic, area not one
 PITCH_UM = (18.0, 15.0)
@@ -75,7 +75,7 @@ def test_t1_absolute_uniform_illumination(q, measure, precision):
     for mutant in (energy, i0):
         assert abs(mutant - expected) > 100 * ulps(16, expected)
     assert expected / energy == pytest.approx(q**2)
-    assert chargedup.refinement(fine, native).factor == (q, q)
+    assert response_module.refinement(fine, native).factor == (q, q)
 
 
 # T2 -------------------------------------------------------------------------
@@ -289,7 +289,7 @@ def test_t6_edges(q):
     print(f"T6 q={q}: smallest converged margin {converged} px; errors {outcomes}")
     assert converged <= needed
     # The margin the response asks for converges; the pixel-wise error is small too.
-    margin = chargedup.diffusion_margin_px(DIFFUSION_PX, (1.0, 1.0))
+    margin = response_module.diffusion_margin_px(DIFFUSION_PX, (1.0, 1.0))
     kept, truth = _gauss_edge_case(q, margin)
     assert np.abs(kept - truth).max() < 1e-5 * truth.max()
     # The edge case has to discriminate: zero margin fails, and the margin the

@@ -26,7 +26,13 @@ def apply_kernel(image: Array, kernel: Array) -> Array:
 
     Returns:
         Array of the shape and dtype of ``image``.
+
+    Raises:
+        ValueError: If ``image`` has fewer than two axes (invariant: the layout
+            convention is owned here).
     """
+    if image.ndim < 2:
+        raise ValueError("inter-pixel coupling needs per-pixel rates")
     ky, kx = kernel.shape
     cy, cx = ky // 2, kx // 2
     ny, nx = image.shape[-2:]

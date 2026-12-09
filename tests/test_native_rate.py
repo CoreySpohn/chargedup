@@ -11,12 +11,12 @@ from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff import FramePlan, Image, Measure, PixelGrid, Rates
 
-import chargedup
 from chargedup import (
     ChargeResponse,
     IntegratingDetector,
     InterpixelCapacitance,
 )
+from chargedup.response import sample_pixels
 
 PIXEL = 0.02  # arcsec
 PITCH_UM = (18.0, 18.0)
@@ -91,7 +91,7 @@ def _rate(detector, origin, shape, precision, margin=None):
     grid = _detector_grid(origin, shape)
     margin = detector.margin_px() if margin is None else margin
     image = _field(grid.refined(Q, margin), precision)
-    return detector.native_rate(image, grid, crop_origin=origin)
+    return detector.native_rate(image, grid, origin_yx=origin)
 
 
 def _full(detector, precision):
@@ -134,7 +134,7 @@ def test_crop_edge_pixels_match_the_full_frame(origin, shape, precision):
     grid = _detector_grid(origin, shape)
     bare = grid.refined(Q, detector.margin_px() - 1)
     collected = ChargeResponse(SIGMA_UM)
-    edge = chargedup.sample_pixels(_field(bare, precision), grid, collected, PITCH_UM)
+    edge = sample_pixels(_field(bare, precision), grid, collected, PITCH_UM)
     flat = detector.flat_window(origin, shape, 0, dtype=edge.data.dtype)
     zero_fill = np.asarray(detector.ipc.couple(edge.data * flat))
     assert np.abs(zero_fill - want).max() > 20 * atol
@@ -172,7 +172,7 @@ def test_margin_is_static_and_counts_diffusion_and_coupling():
     removes its share. Fails if the margin reads the fitted width or drops either part.
     """
     assert _detector().margin_px() == 4 + 1
-    assert _detector(max_diffusion_sigma_um=3 * SIGMA_UM).margin_px() == 10 + 1
+    assert _detector(response=ChargeResponse(SIGMA_UM, 3 * SIGMA_UM)).margin_px() == 11
     assert _detector(ipc=None).margin_px() == 4
     assert _detector(response=None, pixel_pitch_um=None).margin_px() == 1
     assert _detector(response=None, pixel_pitch_um=None, ipc=None).margin_px() == 0
@@ -181,10 +181,8 @@ def test_margin_is_static_and_counts_diffusion_and_coupling():
         lambda d: d.response.diffusion_sigma_um, _detector(), jnp.asarray(1.0)
     )
     assert moved.margin_px() == 5
-    with pytest.raises(ValueError, match="exceeds max_diffusion_sigma_um"):
-        _detector(max_diffusion_sigma_um=SIGMA_UM / 2)
-    with pytest.raises(ValueError, match="needs a response"):
-        _detector(response=None, pixel_pitch_um=None, max_diffusion_sigma_um=1.0)
+    with pytest.raises(ValueError, match="exceeds max_sigma_um"):
+        ChargeResponse(SIGMA_UM, SIGMA_UM / 2)
     traced = jax.jit(
         lambda s: IntegratingDetector(
             pixel_scale_arcsec=PIXEL,
@@ -193,27 +191,27 @@ def test_margin_is_static_and_counts_diffusion_and_coupling():
             pixel_pitch_um=PITCH_UM,
         ).margin_px()
     )
-    with pytest.raises(ValueError, match="traced response needs max_diffusion"):
+    with pytest.raises(ValueError, match="traced diffusion width needs max_sigma_um"):
         traced(1.0)
 
 
 def test_a_fine_image_with_too_little_margin_is_refused(precision):
-    """Fails if a fine image short of ``margin_px()`` is read with zero fill."""
+    """Fails if a fine image that is not ``grid.refined(q, margin_px())`` is read.
+
+    The shared optixstuff helper owns the test, so a short margin (which wraps the
+    periodic field) and a longer one are both refused.
+    """
     detector = _detector()
     grid = _detector_grid((3, 4), (6, 7))
     need = detector.margin_px()
     ok = _field(grid.refined(Q, need), precision)
-    assert detector.native_rate(ok, grid, crop_origin=(3, 4)).grid == grid
+    assert detector.native_rate(ok, grid, origin_yx=(3, 4)).grid == grid
     short = _field(grid.refined(Q, need - 1), precision)
     with pytest.raises(ValueError, match=f"margin_px..={need}"):
-        detector.native_rate(short, grid, crop_origin=(3, 4))
+        detector.native_rate(short, grid, origin_yx=(3, 4))
     more = _field(grid.refined(Q, need + 2), precision)
-    np.testing.assert_allclose(
-        detector.native_rate(more, grid, crop_origin=(3, 4)).data,
-        detector.native_rate(ok, grid, crop_origin=(3, 4)).data,
-        rtol=0,
-        atol=EDGE_ATOL * float(ok.data.max()) * PIXEL**2,
-    )
+    with pytest.raises(ValueError, match=f"margin_px..={need}"):
+        detector.native_rate(more, grid, origin_yx=(3, 4))
 
 
 def test_the_flat_window_slices_the_flat_and_zeros_off_the_detector(precision):
@@ -246,14 +244,14 @@ def _unit_window():
 
 
 def test_native_rate_without_a_response_is_the_area_overlap_route(precision):
-    """With no response and no coupling, native_rate is charge_rate of the collect.
+    """With no response and no coupling, native_rate is the flat times the collect.
 
     Fails if the flat window or the crop changes the plain route.
     """
     detector = _detector(response=None, pixel_pitch_um=None, ipc=None)
     grid = _detector_grid((2, 3), (6, 7))
     image = _field(grid.refined(Q, 0), precision)
-    got = detector.native_rate(image, grid, crop_origin=(2, 3))
+    got = detector.native_rate(image, grid, origin_yx=(2, 3))
     flat = detector.flat_window((2, 3), (6, 7), 0, dtype=got.data.dtype)
     want = detector.collect(image, grid).data * flat
     np.testing.assert_array_max_ulp(np.asarray(got.data), np.asarray(want), maxulp=4)
@@ -274,14 +272,14 @@ def test_gradient_through_the_diffusion_width_under_jit(precision):
     Args:
         precision: Active floating-point dtype.
     """
-    detector = _detector(max_diffusion_sigma_um=1.5 * SIGMA_UM)
+    detector = _detector(response=ChargeResponse(SIGMA_UM, 1.5 * SIGMA_UM))
     grid = _detector_grid((3, 4), (6, 7))
     image = _field(grid.refined(Q, detector.margin_px()), precision)
     weights = jnp.asarray(np.linspace(0.5, 2.0, 42).reshape(6, 7), dtype=precision)
 
     def value(sigma):
         d = eqx.tree_at(lambda x: x.response.diffusion_sigma_um, detector, sigma)
-        return jnp.sum(weights * d.native_rate(image, grid, crop_origin=(3, 4)).data)
+        return jnp.sum(weights * d.native_rate(image, grid, origin_yx=(3, 4)).data)
 
     sigma = jnp.asarray(SIGMA_UM, dtype=precision)
     slope = jax.jit(jax.grad(value))(sigma)
@@ -289,16 +287,15 @@ def test_gradient_through_the_diffusion_width_under_jit(precision):
     if precision == jnp.float64:
         check_grads(value, (sigma,), order=1, modes=("rev",), rtol=1e-5, atol=1e-8)
     # A width above the declared bound raises instead of reading a thin margin.
-    with pytest.raises(Exception, match="exceeds max_diffusion_sigma_um"):
+    with pytest.raises(Exception, match="exceeds max_sigma_um"):
         jax.jit(value)(jnp.asarray(SIGMA_UM * 2.0, dtype=precision)).block_until_ready()
 
 
-def test_charge_rate_is_the_mean_of_the_frame_law_without_dark_and_cic(precision):
-    """The collected charge rate times the frame gives ``mean_and_variance``'s mean.
+def test_native_rate_is_the_mean_of_the_frame_law_without_dark_and_cic(precision):
+    """The native charge rate times the frame gives ``mean_and_variance``'s mean.
 
     A flat, a coupling and read noise are on; dark current and clock-induced
-    charge are off, which is the case the ``charge_rate`` contract states.
-    Tolerance 16 ulps (a product and nine coupled taps).
+    charge are off. Tolerance 16 ulps (a product and nine coupled taps).
 
     Fails if the flat or the coupling acts in one route and not the other.
 
@@ -306,10 +303,10 @@ def test_charge_rate_is_the_mean_of_the_frame_law_without_dark_and_cic(precision
         precision: Active floating-point dtype.
     """
     detector = _detector(response=None, pixel_pitch_um=None, read_noise_e_rms=4.0)
-    rate = jnp.asarray(np.linspace(1.0, 20.0, 168).reshape(SHAPE), dtype=precision)
     grid = _detector_grid((0, 0), SHAPE)
-    image = Image(rate, grid, (), Measure.integral(), "electron/s", "nearest")
-    charge = np.asarray(detector.charge_rate(image).data)
+    fine = _field(grid.refined(Q, detector.margin_px()), precision)
+    charge = np.asarray(detector.native_rate(fine, grid).data)
+    rate = detector.collect(fine, grid).data
     plan = FramePlan(3.0, 2)
     rates = Rates((ox.Band(400.0, 800.0),), "electron", planet=rate[None])
     mean, _ = detector.mean_and_variance(rates, plan)
@@ -359,35 +356,16 @@ def test_plain_detector_head_with_flat_or_coupling(what, precision):
         np.testing.assert_allclose(a, b, rtol=ulps(8, 1.0), atol=0)
 
 
-def test_charge_rate_and_collect_refusals(precision):
-    """Fails if a flat of another shape or a density image reaches ``charge_rate``.
+def test_a_flat_of_another_shape_is_refused_and_the_crop_route_slices_it(precision):
+    """Fails if rates of another shape than the flat reach the frame law.
 
-    ``charge_rate`` acts on a collected integral image of the flat's own shape;
-    the crop route is ``native_rate``, which slices the flat itself.
+    ``mean_and_variance`` acts on rates of the flat's own shape; the crop route
+    is ``native_rate``, which slices the flat itself and agrees with the full frame.
     """
     detector = _detector(response=None, pixel_pitch_um=None)
-    grid = _detector_grid((0, 0), (6, 7))
-    crop = Image(
-        jnp.ones((6, 7), dtype=precision),
-        grid,
-        (),
-        Measure.integral(),
-        "e/s",
-        "nearest",
-    )
+    crop = Rates((ox.Band(400.0, 800.0),), "electron", planet=jnp.ones((1, 6, 7)))
     with pytest.raises(ValueError, match="slice the detector to the crop"):
-        detector.charge_rate(crop)
-    density = Image(
-        jnp.ones(SHAPE, dtype=precision),
-        _detector_grid((0, 0), SHAPE),
-        (),
-        Measure.density("grid"),
-        "e/s",
-        "nearest",
-    )
-    with pytest.raises(ValueError, match="integral"):
-        detector.charge_rate(density)
-    # The crop route needs no pre-slicing and agrees with the full frame.
+        detector.mean_and_variance(crop, FramePlan(1.0, 1))
     full = _detector_grid((0, 0), SHAPE)
     fine = _field(full.refined(Q, detector.margin_px()), precision)
     assert detector.native_rate(fine, full).data.shape == SHAPE

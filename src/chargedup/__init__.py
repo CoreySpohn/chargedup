@@ -5,30 +5,17 @@ Pixel response, inter-pixel capacitance, flat field, gain and readout behind the
 """
 
 from chargedup._version import __version__
-from chargedup.coupling import InterpixelCapacitance, apply_kernel
+from chargedup.coupling import InterpixelCapacitance
 from chargedup.detector import IntegratingDetector
 from chargedup.readout import AbstractReadout, CoaddedReadout, RampReadout
-from chargedup.response import (
-    DIFFUSION_MARGIN_WIDTHS,
-    ChargeResponse,
-    Refinement,
-    diffusion_margin_px,
-    refinement,
-    sample_pixels,
-)
+from chargedup.response import ChargeResponse
 
 __all__ = [
-    "DIFFUSION_MARGIN_WIDTHS",
     "AbstractReadout",
     "ChargeResponse",
     "CoaddedReadout",
     "IntegratingDetector",
     "InterpixelCapacitance",
     "RampReadout",
-    "Refinement",
     "__version__",
-    "apply_kernel",
-    "diffusion_margin_px",
-    "refinement",
-    "sample_pixels",
 ]
