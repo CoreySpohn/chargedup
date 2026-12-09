@@ -38,7 +38,7 @@ def _detector(gain, **kwargs):
     )
 
 
-def _zero_point(gain, *, finite):
+def _zero_point(gain, *, finite, stamped=True):
     """Header calibration at a fixed electron yield: the PHOTMJSR follows the gain.
 
     The infinite-aperture rate and the encircled fraction come from primitives (the
@@ -66,10 +66,10 @@ def _zero_point(gain, *, finite):
         reference_node_fractions=fraction,
         pixel_solid_angle_sr=OMEGA_SR,
         electron_rate_per_jy_infinite=r_inf,
-        photmjsr=data_scale * gain,
-        gain=float(_detector(gain).gain_e_per_dn),  # as the builder passes it
+        photmjsr=data_scale * gain if stamped else None,
+        gain=float(_detector(gain).gain_e_per_dn) if stamped else None,
         encircled_fraction=encircled,
-        readout=MODE,
+        readout=MODE if stamped else "",
     )
     return zero_point, data_scale
 
@@ -148,6 +148,9 @@ def test_t3_readout_stamp_and_variance_in_counts(precision):
     wrong = _detector(gain, readout=RampReadout(3))
     with pytest.raises(StampMismatchError):
         wrong.check_zero_point(zero_point)
+    unstamped, _ = _zero_point(gain, finite=False, stamped=False)
+    with pytest.raises(ValueError, match="does not stamp"):
+        detector.check_zero_point(unstamped)
 
 
 @vv.case("detector-exposure-time", "code-verification")

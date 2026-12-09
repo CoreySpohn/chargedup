@@ -452,15 +452,24 @@ class IntegratingDetector(AbstractGaussianDetector):
     def check_zero_point(self, zero_point: ZeroPoint) -> None:
         """Refuse a zero point stamped with another gain or readout label.
 
+        The one pair check (seam): a hand-built zero point that stamps neither
+        is refused, because the pairing cannot be verified.
+
         Args:
             zero_point: Calibration to pair with this detector.
 
         Raises:
             StampMismatchError: If a stamped gain or readout differs.
+            ValueError: If the zero point does not stamp the gain or the readout.
         """
-        check_stamps(
+        unverified = check_stamps(
             zero_point.built_at,
             gain_stamps(self.gain_e_per_dn, self.readout.label),
             what="zero point",
             labels=("gain", "readout"),
         )
+        if unverified:
+            raise ValueError(
+                f"the zero point does not stamp {', '.join(unverified)}: build it "
+                "with the detector's gain and readout label"
+            )
