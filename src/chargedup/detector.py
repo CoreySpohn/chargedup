@@ -11,11 +11,18 @@ import numpy as np
 from hwoutils.leaves import as_float_leaf, as_leaf, is_concrete, require_range
 from jax.typing import ArrayLike
 from jaxtyping import Array
-from optixstuff import FramePlan, Image, PixelGrid, Rates, ZeroPoint, moment_rate
+from optixstuff import (
+    AbstractGaussianDetector,
+    FramePlan,
+    Image,
+    PixelGrid,
+    Rates,
+    ZeroPoint,
+    moment_rate,
+)
 from optixstuff.detector import (
     _align_band,
     _check_electrons,
-    _GaussianDetector,
     _offset_mean,
     _require_concrete_offset,
 )
@@ -25,7 +32,7 @@ from chargedup.readout import AbstractReadout, CoaddedReadout
 from chargedup.response import PixelResponse, sample_pixels
 
 
-class IntegratingDetector(_GaussianDetector):
+class IntegratingDetector(AbstractGaussianDetector):
     """A detector that integrates charge: pixel response, flat, coupling, gain.
 
     Order of operations, the same in the mean, the variance and the draws:
@@ -175,6 +182,10 @@ class IntegratingDetector(_GaussianDetector):
                 "until the zero point has a spatial conversion"
             )
         require_range("gain_e_per_dn", self.gain_e_per_dn, 0.0, open_low=True)
+        self.readout.check_detector(
+            cic=self.clock_induced_charge_e_per_pixel_frame,
+            excess=self.excess_noise_factor_sq,
+        )
         if self.flat is not None:
             if self.flat.ndim != 2 or self.flat_support.shape != self.flat.shape:
                 raise ValueError("flat and flat_support must be (ny, nx) arrays")
@@ -299,6 +310,11 @@ class IntegratingDetector(_GaussianDetector):
                 a coupling, or a delivered variance is passed.
         """
         if rates.n_pix is not None or rates.variance is not None:
+            if not self.readout.aperture_reducible:
+                raise ValueError(
+                    f"aperture rates follow the co-added frame law, which "
+                    f"{type(self.readout).__name__} does not: give per-pixel rates"
+                )
             if self.flat is not None or self.ipc is not None:
                 raise ValueError(
                     "aperture rates cannot carry a per-pixel flat or the coupling "
