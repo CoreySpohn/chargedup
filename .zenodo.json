@@ -1,0 +1,26 @@
+{
+  "upload_type": "software",
+  "creators": [
+    {
+      "orcid": "0000-0002-3138-0240",
+      "affiliation": "University of Maryland, Baltimore County; NASA Goddard Space Flight Center; CRESST II",
+      "name": "Spohn, Corey"
+    }
+  ],
+  "license": "MIT",
+  "title": "chargedup",
+  "description": "chargedup is an open-source JAX library of detector physics, pixel response, inter-pixel capacitance, flat field, gain and readout, for the Habitable Worlds Observatory direct imaging simulation suite.",
+  "keywords": [
+    "Habitable Worlds Observatory",
+    "direct imaging",
+    "detector",
+    "JAX"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/CoreySpohn/chargedup",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    }
+  ]
+}

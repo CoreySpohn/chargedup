@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: chargedup
+abstract: "chargedup is an open-source JAX library of detector physics, pixel response, inter-pixel capacitance, flat field, gain and readout, for the Habitable Worlds Observatory direct imaging simulation suite."
+authors:
+  - family-names: Spohn
+    given-names: Corey
+    orcid: "https://orcid.org/0000-0002-3138-0240"
+    affiliation: "University of Maryland, Baltimore County; NASA Goddard Space Flight Center; CRESST II"
+repository-code: "https://github.com/CoreySpohn/chargedup"
+license: MIT

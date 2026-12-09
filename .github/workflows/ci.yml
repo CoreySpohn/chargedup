@@ -1,0 +1,198 @@
+name: CI
+
+# Replaces tests.yml. Quick tier on every push and pull request, docs with executed
+# examples, and the slow tier on a nightly schedule. No secrets are used: the default
+# GITHUB_TOKEN with read access is enough because every sibling library is public.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: "17 7 * * *"   # nightly, 07:17 UTC (default branch only)
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Test selection for a manual run"
+        default: "not slow"
+        type: choice
+        options: [ "not slow", "slow", "all" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  JAX_PLATFORMS: cpu
+  # Batched programs can stall on 2-vCPU runners with the default Eigen threading.
+  XLA_FLAGS: --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1
+  JAX_COMPILATION_CACHE_DIR: ${{ github.workspace }}/.jax_cache
+  JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "1"
+  PYTHONHASHSEED: "0"
+
+jobs:
+  quick:
+    name: Quick tier (py${{ matrix.python-version }}, ${{ matrix.precision }})
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.tier != 'slow')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+        precision: [float32, float64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Restore the JAX compile cache
+        id: jax-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .jax_cache
+          key: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ matrix.precision }}-${{ hashFiles('pyproject.toml', '.github/sibling-pins.txt') }}-${{ github.sha }}
+          restore-keys: |
+            jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ matrix.precision }}-${{ hashFiles('pyproject.toml', '.github/sibling-pins.txt') }}-
+            jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ matrix.precision }}-
+
+      - name: Install the package and test tools
+        run: |
+          uv venv .venv --python ${{ matrix.python-version }}
+          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          # One resolve, so pinned siblings satisfy the package floors.
+          uv pip install --python .venv/bin/python -e ".[test]" --override .github/sibling-pins.txt ruff==0.17.3 deptry ty==0.0.96
+
+      - name: Lint and formatting
+        run: |
+          ruff check src/chargedup tests
+          ruff format --check src/chargedup tests
+
+      - name: Check dependencies
+        run: deptry src/chargedup
+
+      - name: Check types (advisory)
+        continue-on-error: true
+        run: ty check src/chargedup
+
+      - name: Quick tier
+        run: |
+          pytest tests/ -m "not slow" --precision=${{ matrix.precision }} -ra --tb=short \
+            --timeout=300 --fail-slow=30s \
+            --durations=15 --durations-min=1.0 \
+            --junitxml=junit-quick.xml
+
+      - name: Job summary
+        if: always()
+        run: python .github/scripts/ci_summary.py junit-quick.xml --title "Quick tier" --budget-seconds 600
+
+      - name: Save the JAX compile cache
+        if: always() && steps.jax-cache.outputs.cache-hit != 'true' && hashFiles('.jax_cache/*') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .jax_cache
+          key: ${{ steps.jax-cache.outputs.cache-primary-key }}
+
+  docs:
+    name: Docs with executed examples
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.tier != 'slow')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # hatch-vcs needs tags for the docs version
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .jax_cache
+          key: jax-docs-${{ hashFiles('pyproject.toml') }}-${{ github.sha }}
+          restore-keys: jax-docs-${{ hashFiles('pyproject.toml') }}-
+
+      - name: Install docs dependencies
+        run: |
+          uv venv .venv --python 3.12
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          # One resolve, so pinned siblings satisfy the package floors.
+          uv pip install --python .venv/bin/python -e ".[docs,test]" --override .github/sibling-pins.txt
+
+      # Every Python fence in README.md and docs runs as a test. A block that cannot run on a
+      # runner carries the info string `python notest` and a one-line reason above it.
+      - name: Execute fenced code blocks
+        run: |
+          pytest README.md docs --markdown-docs --markdown-docs-syntax=superfences \
+            -p hwoutils.precision_guard -p no:cacheprovider --timeout=120 -ra --tb=short \
+            --junitxml=junit-docs.xml
+
+      # Executes {code-cell} blocks and notebooks, and fails on any Sphinx warning.
+      - name: Build docs with execution forced
+        run: |
+          sphinx-build -W --keep-going -b html \
+            -D nb_execution_mode=force -D nb_execution_raise_on_error=1 \
+            docs docs/_build/html
+
+      - name: Job summary
+        if: always()
+        run: python .github/scripts/ci_summary.py junit-docs.xml --title "Docs examples" --budget-seconds 300 --allow-skips
+
+  slow:
+    name: Slow tier
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier != 'not slow')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .jax_cache
+          key: jax-slow-float64-${{ hashFiles('pyproject.toml', '.github/sibling-pins.txt') }}-${{ github.sha }}
+          restore-keys: jax-slow-float64-${{ hashFiles('pyproject.toml', '.github/sibling-pins.txt') }}-
+
+      - name: Install the package and test tools
+        run: |
+          uv venv .venv --python 3.12
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          # One resolve, so pinned siblings satisfy the package floors.
+          uv pip install --python .venv/bin/python -e ".[test]" --override .github/sibling-pins.txt
+
+      - name: Slow tier (hypothesis nightly profile)
+        env:
+          HYPOTHESIS_PROFILE: nightly
+        run: |
+          status=0
+          pytest tests/ -m slow --precision=float64 -ra --tb=short --timeout=900 \
+            --durations=25 --junitxml=junit-slow.xml || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 5 ]; then
+            exit "$status"
+          fi
+
+      - name: Job summary
+        if: always()
+        run: python .github/scripts/ci_summary.py junit-slow.xml --title "Slow tier" --allow-skips
