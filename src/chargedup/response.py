@@ -94,13 +94,15 @@ def refinement(fine: PixelGrid, native: PixelGrid) -> Refinement:
     return Refinement(tuple(factors), tuple(start), tuple(phase))
 
 
-class PixelResponse(eqx.Module):
+class ChargeResponse(eqx.Module):
     """Pixel box and Gaussian charge diffusion as one unit-DC Fourier multiplier.
 
     The response is defined in pixel-index coordinates, so it is separable on a
     sheared sky grid. The multiplier acts on the density of a band-limited
     field; it has unit DC and is real and even, so it moves no flux and no
-    centroid. A measured intra-pixel map is not part of the first version.
+    centroid. A measured intra-pixel map is not part of the first version. It
+    is not :class:`optixstuff.PixelResponse`, the scalar-frame form with its
+    width in pixels.
 
     Attributes:
         diffusion_sigma_um: Gaussian charge-diffusion width in micrometres, a fit
@@ -151,23 +153,36 @@ class PixelResponse(eqx.Module):
         gy = jnp.sinc(fy) * jnp.exp(-2 * jnp.pi**2 * (sy * fy) ** 2)
         return gy[:, None] * gx[None, :]
 
-    def margin_px(self, pixel_pitch_um: tuple[float, float]) -> int:
-        """Native pixels of real field to carry beyond a crop for this width.
 
-        Args:
-            pixel_pitch_um: Physical pixel pitch ``(x, y)`` in micrometres.
+def diffusion_margin_px(
+    max_diffusion_sigma_um: float, pixel_pitch_um: tuple[float, float]
+) -> int:
+    """Native pixels of real field to carry beyond a crop for a width bound.
 
-        Returns:
-            ``DIFFUSION_MARGIN_WIDTHS`` widths of the wider axis, rounded up.
-        """
-        widest = max(float(self.diffusion_sigma_um) / p for p in pixel_pitch_um)
-        return math.ceil(DIFFUSION_MARGIN_WIDTHS * widest)
+    Static: it is computed from a declared upper bound on the width, never from
+    the fitted leaf, so it sizes a grid under ``jit`` and ``grad``.
+
+    Args:
+        max_diffusion_sigma_um: Upper bound on ``diffusion_sigma_um``, in micrometres.
+        pixel_pitch_um: Physical pixel pitch ``(x, y)`` in micrometres.
+
+    Returns:
+        ``DIFFUSION_MARGIN_WIDTHS`` widths of the wider axis, rounded up.
+
+    Raises:
+        ValueError: If the bound is negative or not finite.
+    """
+    bound = float(max_diffusion_sigma_um)
+    if not math.isfinite(bound) or bound < 0:
+        raise ValueError("max_diffusion_sigma_um must be finite and non-negative")
+    widest = max(bound / p for p in pixel_pitch_um)
+    return math.ceil(DIFFUSION_MARGIN_WIDTHS * widest)
 
 
 def sample_pixels(
     image: Image,
     grid: PixelGrid,
-    response: PixelResponse,
+    response: ChargeResponse,
     pixel_pitch_um: tuple[float, float],
 ) -> Image:
     """Integrate a band-limited fine image over the pixels of ``grid``.
@@ -178,7 +193,7 @@ def sample_pixels(
     multiplier as a shift) and multiplied by the native pixel area. The fine
     grid must refine ``grid`` padded by a margin of real field; the field is
     treated as periodic over the fine array, so the margin keeps the wrapped
-    edge out of the kept pixels (``PixelResponse.margin_px``).
+    edge out of the kept pixels (``diffusion_margin_px``).
 
     Args:
         image: Integral or density image on the fine grid with

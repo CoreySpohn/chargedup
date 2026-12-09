@@ -10,7 +10,7 @@ from hwoutils.testing import ulps
 from optixstuff import Image, Measure, PixelGrid
 
 import chargedup
-from chargedup import PixelResponse, sample_pixels
+from chargedup import ChargeResponse, sample_pixels
 from chargedup import response as response_module
 
 AREA_BASIS = (0.031, 0.047)  # native pixel size, arcsec: anisotropic, area not one
@@ -65,7 +65,7 @@ def test_t1_absolute_uniform_illumination(q, measure, precision):
     density = np.full(fine.shape, i0, dtype=precision)
     data = density if measure == "density" else density * fine.pixel_area
     kind = Measure.density("grid") if measure == "density" else Measure.integral()
-    out = sample_pixels(_image(fine, data, kind), native, PixelResponse(2.0), PITCH_UM)
+    out = sample_pixels(_image(fine, data, kind), native, ChargeResponse(2.0), PITCH_UM)
     assert out.grid == native and out.measure == Measure.integral()
     np.testing.assert_allclose(
         out.data, expected, rtol=0, atol=ulps(16, expected), err_msg="T1"
@@ -160,7 +160,7 @@ def test_t2_oracle_ladder():
 def _t2_runs(q, response=None, pitch=T2_PITCH):
     """Max error over the 25 phases against the closed form, per phase."""
     native = _native((20, 20), (9.5, 9.5), basis=(0.8, 1.3))
-    response = response or PixelResponse(SIGMA_UM)
+    response = response or ChargeResponse(SIGMA_UM)
     amplitude = T2_TERMS[0][2] * native.pixel_area
     worst = []
     for sx in np.linspace(0, q - 1, 5):
@@ -191,7 +191,7 @@ def test_t2_pixel_integral_at_a_discriminating_frequency(q, monkeypatch):
     good = _t2_runs(q)
     assert good.max() < 1e-12, good.max()
     # Mutant: widths 0.22 for 0.20 (and 0.275 for 0.25).
-    wide = _t2_runs(q, PixelResponse(SIGMA_UM * 1.1))
+    wide = _t2_runs(q, ChargeResponse(SIGMA_UM * 1.1))
     assert wide.max() > 1e-2
     # Mutant: x and y pitch swapped.
     assert _t2_runs(q, pitch=T2_PITCH[::-1]).max() > 1e-2
@@ -217,6 +217,7 @@ def test_t2_pixel_integral_at_a_discriminating_frequency(q, monkeypatch):
 
 SOURCE_SIGMA = 1.5  # native pixels, so the field is band-limited at both factors
 DIFFUSION_PX = 1.0
+MARGIN_SLACK = 2  # native pixels: DIFFUSION_MARGIN_WIDTHS keeps one width of slack
 
 
 def _gauss_edge_case(q, margin, zero_margin=False):
@@ -237,7 +238,7 @@ def _gauss_edge_case(q, margin, zero_margin=False):
     out = sample_pixels(
         _image(fine, data, cutoff=(0.4, 0.4)),
         native,
-        PixelResponse(DIFFUSION_PX),
+        ChargeResponse(DIFFUSION_PX),
         (1.0, 1.0),
     )
     # Closed form: Gaussian * Gaussian is Gaussian, then the unit box.
@@ -288,9 +289,13 @@ def test_t6_edges(q):
     print(f"T6 q={q}: smallest converged margin {converged} px; errors {outcomes}")
     assert converged <= needed
     # The margin the response asks for converges; the pixel-wise error is small too.
-    margin = PixelResponse(DIFFUSION_PX).margin_px((1.0, 1.0))
+    margin = chargedup.diffusion_margin_px(DIFFUSION_PX, (1.0, 1.0))
     kept, truth = _gauss_edge_case(q, margin)
     assert np.abs(kept - truth).max() < 1e-5 * truth.max()
+    # The edge case has to discriminate: zero margin fails, and the margin the
+    # response asks for is not wasteful beyond the declared slack.
+    assert converged >= 1, outcomes
+    assert margin - converged <= MARGIN_SLACK, (margin, converged)
     # A margin one pixel short of convergence fails the tolerance.
     short = outcomes[converged - 1]
     assert short[0] > 1e-5 or short[1] > 1e-4

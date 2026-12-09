@@ -10,8 +10,9 @@ from chargedup.detector import IntegratingDetector
 from chargedup.readout import AbstractReadout, CoaddedReadout, RampReadout
 from chargedup.response import (
     DIFFUSION_MARGIN_WIDTHS,
-    PixelResponse,
+    ChargeResponse,
     Refinement,
+    diffusion_margin_px,
     refinement,
     sample_pixels,
 )
@@ -19,14 +20,15 @@ from chargedup.response import (
 __all__ = [
     "DIFFUSION_MARGIN_WIDTHS",
     "AbstractReadout",
+    "ChargeResponse",
     "CoaddedReadout",
     "IntegratingDetector",
     "InterpixelCapacitance",
-    "PixelResponse",
     "RampReadout",
     "Refinement",
     "__version__",
     "apply_kernel",
+    "diffusion_margin_px",
     "refinement",
     "sample_pixels",
 ]

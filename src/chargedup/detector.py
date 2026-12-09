@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, as_leaf, is_concrete, require_range
+from hwoutils.precision import float_dtype
 from jax.typing import ArrayLike
 from jaxtyping import Array
 from optixstuff import (
@@ -18,18 +19,23 @@ from optixstuff import (
     PixelGrid,
     Rates,
     ZeroPoint,
+    align_band,
+    check_electrons,
     moment_rate,
-)
-from optixstuff.detector import (
-    _align_band,
-    _check_electrons,
-    _offset_mean,
-    _require_concrete_offset,
+    offset_mean,
+    require_concrete_offset,
 )
 
 from chargedup.coupling import InterpixelCapacitance
 from chargedup.readout import AbstractReadout, CoaddedReadout
-from chargedup.response import PixelResponse, sample_pixels
+from chargedup.response import (
+    ChargeResponse,
+    diffusion_margin_px,
+    refinement,
+    sample_pixels,
+)
+
+MARGIN_SLACK_PX = 1e-9  # tol: algorithm, margins are exact integers of native pixels
 
 
 class IntegratingDetector(AbstractGaussianDetector):
@@ -58,6 +64,10 @@ class IntegratingDetector(AbstractGaussianDetector):
             ideal pixel (exact area overlap).
         pixel_pitch_um: Static physical pixel pitch ``(x, y)`` in micrometres,
             required with a response; it sets the diffusion width per axis.
+        max_diffusion_sigma_um: Static upper bound on the fitted diffusion
+            width, in micrometres. It sizes ``margin_px`` so the margin is
+            static under ``jit`` and ``grad``; a width above it raises at the
+            next ``native_rate``. Defaults to the width of a concrete response.
         ipc: Inter-pixel coupling, or None.
         flat: Positive per-pixel gain map on the native grid, mean one over
             ``flat_support``, or None for a unit flat.
@@ -71,8 +81,9 @@ class IntegratingDetector(AbstractGaussianDetector):
     """
 
     law: ClassVar[Literal["moment_matched"]] = "moment_matched"
-    response: PixelResponse | None
+    response: ChargeResponse | None
     pixel_pitch_um: tuple[float, float] | None = eqx.field(static=True)
+    max_diffusion_sigma_um: float | None = eqx.field(static=True)
     ipc: InterpixelCapacitance | None
     flat: Array | None
     flat_support: Array | None
@@ -95,8 +106,9 @@ class IntegratingDetector(AbstractGaussianDetector):
         read_time_s: ArrayLike = 0.0,
         overlaps_read: bool = False,
         registration_mas: ArrayLike | None = None,
-        response: PixelResponse | None = None,
+        response: ChargeResponse | None = None,
         pixel_pitch_um: tuple[float, float] | None = None,
+        max_diffusion_sigma_um: float | None = None,
         ipc: InterpixelCapacitance | None = None,
         flat: ArrayLike | None = None,
         flat_support: ArrayLike | None = None,
@@ -121,6 +133,8 @@ class IntegratingDetector(AbstractGaussianDetector):
             registration_mas: Optional (x, y) displacement of the image in mas.
             response: Pixel box and diffusion, or None.
             pixel_pitch_um: Physical pixel pitch ``(x, y)`` in micrometres.
+            max_diffusion_sigma_um: Upper bound on the diffusion width in
+                micrometres; defaults to the width of a concrete ``response``.
             ipc: Inter-pixel coupling, or None.
             flat: Positive flat map ``(ny, nx)``, or None.
             flat_support: Boolean mask ``(ny, nx)`` the flat averages to one
@@ -147,6 +161,16 @@ class IntegratingDetector(AbstractGaussianDetector):
         self.pixel_pitch_um = (
             None if pixel_pitch_um is None else tuple(float(p) for p in pixel_pitch_um)
         )
+        if response is None or max_diffusion_sigma_um is not None:
+            bound = max_diffusion_sigma_um
+        elif is_concrete(response.diffusion_sigma_um):
+            bound = float(response.diffusion_sigma_um)
+        else:
+            raise ValueError(
+                "a traced response needs max_diffusion_sigma_um: the margin is "
+                "static and cannot be read from a traced width"
+            )
+        self.max_diffusion_sigma_um = None if bound is None else float(bound)
         self.ipc = ipc
         self.flat = None if flat is None else as_float_leaf(flat)
         if flat is None:
@@ -176,6 +200,22 @@ class IntegratingDetector(AbstractGaussianDetector):
                 raise ValueError("a pixel response needs pixel_pitch_um as (x, y)")
             if not all(math.isfinite(p) and p > 0 for p in pitch):
                 raise ValueError("pixel_pitch_um must be finite and positive")
+            if self.max_diffusion_sigma_um is None or not (
+                math.isfinite(self.max_diffusion_sigma_um)
+                and self.max_diffusion_sigma_um >= 0
+            ):
+                raise ValueError(
+                    "max_diffusion_sigma_um must be finite and non-negative"
+                )
+            if is_concrete(self.response.diffusion_sigma_um) and (
+                float(self.response.diffusion_sigma_um) > self.max_diffusion_sigma_um
+            ):
+                raise ValueError(
+                    "diffusion_sigma_um exceeds max_diffusion_sigma_um, which sizes "
+                    "the margin"
+                )
+        elif self.max_diffusion_sigma_um is not None:
+            raise ValueError("max_diffusion_sigma_um needs a response")
         if self.gain_e_per_dn.shape != ():
             raise ValueError(
                 "gain_e_per_dn must be a scalar: per-amplifier gain is refused "
@@ -226,6 +266,145 @@ class IntegratingDetector(AbstractGaussianDetector):
             return super().collect(image, grid)
         return sample_pixels(image, grid, self.response, self.pixel_pitch_um)
 
+    @override
+    def margin_px(self) -> int:
+        """Native pixels of real field to carry beyond a crop, static.
+
+        The diffusion margin from ``max_diffusion_sigma_um`` plus the reach of
+        the coupling kernel (one pixel for a 3 by 3 kernel), so that coupling at
+        the crop edge sees the charge its outside neighbours hold.
+
+        Returns:
+            Native pixels on every side of the crop.
+        """
+        diffusion = (
+            0
+            if self.response is None
+            else diffusion_margin_px(self.max_diffusion_sigma_um, self.pixel_pitch_um)
+        )
+        return diffusion + self._ipc_reach()
+
+    def _ipc_reach(self) -> int:
+        """Native pixels the coupling kernel reaches, from its static shape."""
+        if self.ipc is None:
+            return 0
+        ky, kx = self.ipc.neighbours.shape
+        return max(ky, kx) // 2
+
+    def flat_window(
+        self,
+        crop_origin: tuple[int, int],
+        shape: tuple[int, int],
+        margin: int = 0,
+        *,
+        dtype=None,
+    ) -> Array:
+        """Return the flat on a crop padded by ``margin``, zero off the detector.
+
+        The one slicing of the detector's per-pixel state to a crop. Pixels of
+        the padded window that fall outside the detector hold zero, because no
+        pixel is there to collect charge; a detector with no flat has a unit flat.
+
+        Args:
+            crop_origin: Static ``(row, column)`` of the crop's first pixel on
+                the detector.
+            shape: Crop shape ``(ny, nx)``.
+            margin: Native pixels added on every side.
+            dtype: Floating dtype of a unit flat; defaults to the working precision.
+
+        Returns:
+            Array of shape ``(ny + 2 margin, nx + 2 margin)``.
+
+        Raises:
+            ValueError: If the crop is not inside the detector or the margin is
+                negative.
+        """
+        row, column = (int(v) for v in crop_origin)
+        (ny, nx), (dy, dx) = shape, self.shape
+        if margin < 0 or row < 0 or column < 0 or row + ny > dy or column + nx > dx:
+            raise ValueError(
+                f"the crop of shape {tuple(shape)} at {(row, column)} with margin "
+                f"{margin} is not inside the {self.shape} detector"
+            )
+        base = (
+            jnp.ones(self.shape, dtype=dtype or float_dtype())
+            if self.flat is None
+            else self.flat
+        )
+        padded = jnp.pad(base, margin)
+        return padded[row : row + ny + 2 * margin, column : column + nx + 2 * margin]
+
+    def _require_margin(self, image: Image, grid: PixelGrid) -> None:
+        """Refuse a fine image that holds less real field than ``margin_px``."""
+        need = self.margin_px()
+        if need == 0:
+            return
+        fine = image.grid
+        (qx, qy), (x0, y0), (px, py) = refinement(fine, grid)
+        have = []
+        for q, first, n_fine, n in (
+            (qx, x0 + px, fine.shape[1], grid.shape[1]),
+            (qy, y0 + py, fine.shape[0], grid.shape[0]),
+        ):
+            last = first + q * (n - 1)
+            have += [(first + 0.5) / q - 0.5, (n_fine - 1 - last + 0.5) / q - 0.5]
+        if min(have) < need - MARGIN_SLACK_PX:
+            raise ValueError(
+                f"the fine image carries {min(have):.3g} native pixels of field "
+                f"beyond the crop but the detector needs margin_px()={need}: build "
+                "it on grid.refined(q, margin_px())"
+            )
+
+    @override
+    def native_rate(
+        self, image: Image, grid: PixelGrid, *, crop_origin: tuple[int, int] = (0, 0)
+    ) -> Image:
+        """Return ``K * (flat * collect(image))`` on the crop, edges included.
+
+        The fine image is collected onto the crop padded by the coupling reach,
+        the flat window (zero off the detector) multiplies it, the coupling mixes
+        it once, and the crop is cut out: a crop-edge pixel holds the charge its
+        outside neighbours couple in, as in a full-frame computation. A diffusion
+        width above ``max_diffusion_sigma_um`` raises, also under ``jit``.
+
+        Args:
+            image: Fine rate image on ``grid.refined(q, margin_px())`` with
+                ``reconstruction="band_limited"`` and a declared cutoff when the
+                detector has a response; electron/s.
+            grid: Native target grid, the crop of the exposure.
+            crop_origin: Static ``(row, column)`` of the crop's first pixel on
+                the detector, where the flat is read.
+
+        Returns:
+            Integral image of the charge rate on exactly ``grid``.
+
+        Raises:
+            ValueError: If the image holds less field than ``margin_px()``, or
+                the crop is not inside the detector.
+        """
+        self._require_margin(image, grid)
+        reach = self._ipc_reach()
+        padded = grid.padded(reach)
+        if self.response is None:
+            collected = super().collect(image, padded)
+        else:
+            sigma = eqx.error_if(
+                self.response.diffusion_sigma_um,
+                self.response.diffusion_sigma_um > self.max_diffusion_sigma_um,
+                "diffusion_sigma_um exceeds max_diffusion_sigma_um: the margin "
+                "is too small for this width",
+            )
+            response = eqx.tree_at(lambda r: r.diffusion_sigma_um, self.response, sigma)
+            collected = sample_pixels(image, padded, response, self.pixel_pitch_um)
+        data = collected.data
+        if self.flat is not None or reach:
+            window = self.flat_window(crop_origin, grid.shape, reach, dtype=data.dtype)
+            data = data * window.astype(data.dtype)
+        data = self._couple_checked(data)
+        ny, nx = grid.shape
+        data = data[..., reach : reach + ny, reach : reach + nx]
+        return replace(collected, data=data, grid=grid)
+
     def _flat(self, data: Array) -> Array:
         """Multiply by the flat, which must match the native spatial shape."""
         if self.flat is None:
@@ -271,7 +450,7 @@ class IntegratingDetector(AbstractGaussianDetector):
 
     def _photocharge(self, rates: Rates) -> Rates:
         """Per-pixel photocharge rates: the total, with the flat applied."""
-        _check_electrons(rates)
+        check_electrons(rates)
         return Rates(
             rates.bands,
             "electron",
@@ -323,7 +502,7 @@ class IntegratingDetector(AbstractGaussianDetector):
             return super().mean_and_variance(
                 rates, plan, offset=offset, variance=variance, sum_bands=sum_bands
             )
-        _require_concrete_offset(self, offset)
+        require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         charge, shot = self.readout.charge_moments(
@@ -333,8 +512,8 @@ class IntegratingDetector(AbstractGaussianDetector):
         shot = self._couple_checked_variance(shot)
         var = shot + self.readout.read_variance(plan, shot, self.read_noise_e_rms)
         if offset is not None:
-            mean = _offset_mean(mean, offset)
-            var = jnp.broadcast_to(_align_band(var, mean.ndim), mean.shape)
+            mean = offset_mean(mean, offset)
+            var = jnp.broadcast_to(align_band(var, mean.ndim), mean.shape)
         if sum_bands:
             return jnp.sum(mean, axis=0), jnp.sum(var, axis=0)
         return mean, var
@@ -362,7 +541,7 @@ class IntegratingDetector(AbstractGaussianDetector):
         Returns:
             Sampled integrated electrons, shape ``(W, *spatial)``.
         """
-        _require_concrete_offset(self, offset)
+        require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         key_charge, key_read = jax.random.split(key)
@@ -371,7 +550,7 @@ class IntegratingDetector(AbstractGaussianDetector):
         )
         coupled = self._couple_checked(charge)
         read = self.readout.draw_read(key_read, plan, coupled, self.read_noise_e_rms)
-        return _offset_mean(coupled + read, offset)
+        return offset_mean(coupled + read, offset)
 
     @override
     def electrons_to_dn(self, electrons: ArrayLike) -> Array:
@@ -400,6 +579,7 @@ class IntegratingDetector(AbstractGaussianDetector):
         """
         return jnp.asarray(counts) * self.gain_e_per_dn
 
+    @override
     def check_zero_point(self, zero_point: ZeroPoint) -> None:
         """Refuse a zero point stamped with another gain or readout mode.
 
