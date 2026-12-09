@@ -11,6 +11,7 @@ from jaxtyping import Array
 from optixstuff import Image, Measure, PixelGrid, require_band_limit
 
 DIFFUSION_MARGIN_WIDTHS = 5.0
+GRID_RATIO_RTOL = 1e-9  # tol: algorithm, grid bases are built from exact integer ratios
 """Diffusion widths of real field a fine image must hold beyond the target grid.
 
 The edge test (a bright source at the crop edge) converges flux to 1e-5 and
@@ -67,24 +68,22 @@ def refinement(fine: PixelGrid, native: PixelGrid) -> Refinement:
     ):
         column, fine_column = basis[:, axis], fine_basis[:, axis]
         q = np.linalg.norm(column) / np.linalg.norm(fine_column)
-        if abs(q - round(q)) > 1e-9 * q or round(q) < 1:  # precision-ok: grid ratio
+        if abs(q - round(q)) > GRID_RATIO_RTOL * q or round(q) < 1:
             raise ValueError(
                 f"native pixel is not an integer multiple of the fine pixel along "
                 f"axis {'xy'[axis]} (ratio {q})"
             )
         q = round(q)
-        if not np.allclose(
-            column, q * fine_column, rtol=1e-9, atol=0
-        ):  # precision-ok: grid
+        if not np.allclose(column, q * fine_column, rtol=GRID_RATIO_RTOL, atol=0):
             raise ValueError("fine basis must be the native basis divided by integers")
         # Native index k sits at fine index q (k - c) + c_fine.
         first = fine_c - q * c
         nearest = round(first)
-        if abs(first - nearest) < 1e-9 * max(1.0, abs(first)):  # precision-ok: grid
+        if abs(first - nearest) < GRID_RATIO_RTOL * max(1.0, abs(first)):
             first = float(nearest)
         low = math.floor(first)
         last = first + q * (n - 1)
-        if low < 0 or last > fine_n - 1 + 1e-9:  # precision-ok: grid
+        if low < 0 or last > fine_n - 1 + GRID_RATIO_RTOL:
             raise ValueError(
                 f"the fine array does not contain every native pixel centre along "
                 f"axis {'xy'[axis]}"

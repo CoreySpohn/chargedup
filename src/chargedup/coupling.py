@@ -8,6 +8,8 @@ import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete
 from jaxtyping import Array
 
+MIN_INVERTIBLE_TRANSFER = 1e-6  # tol: algorithm, smallest invertible transfer
+
 
 def apply_kernel(image: Array, kernel: Array) -> Array:
     """Convolve the last two axes with ``kernel``, filling outside the array with zero.
@@ -143,7 +145,7 @@ class InterpixelCapacitance(eqx.Module):
             raise ValueError("kernel and support must be odd by odd")
         big = _embed(deconv, size)
         transfer = np.fft.fft2(big)
-        if np.min(np.abs(transfer)) < 1e-6:  # precision-ok: float64 host inversion
+        if np.min(np.abs(transfer)) < MIN_INVERTIBLE_TRANSFER:
             raise ValueError("the deconvolution kernel has no inverse")
         inverse = np.fft.ifft2(1 / transfer).real
         sy, sx = support[0] // 2, support[1] // 2
