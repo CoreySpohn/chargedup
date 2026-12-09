@@ -23,6 +23,7 @@ dependencies = [
     "optixstuff>=7.0.0",
     "jax>=0.8.1",
     "jaxlib>=0.8.1",
+    "jaxtyping>=0.3.3",
 ]
 
 [project.optional-dependencies]
