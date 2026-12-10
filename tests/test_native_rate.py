@@ -281,7 +281,8 @@ def test_gradient_through_the_diffusion_width_under_jit(precision):
         d = eqx.tree_at(lambda x: x.response.diffusion_sigma_um, detector, sigma)
         return jnp.sum(weights * d.native_rate(image, grid, origin_yx=(3, 4)).data)
 
-    sigma = jnp.asarray(SIGMA_UM, dtype=precision)
+    # Between the start width and the declared bound: a fit may move the width here.
+    sigma = jnp.asarray(1.25 * SIGMA_UM, dtype=precision)
     slope = jax.jit(jax.grad(value))(sigma)
     assert float(jnp.abs(slope)) > 1e-3
     if precision == jnp.float64:
