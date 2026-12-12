@@ -15,8 +15,10 @@ from jax.typing import ArrayLike
 from jaxtyping import Array
 from optixstuff import (
     AbstractGaussianDetector,
+    AbstractInformation,
     FramePlan,
     Image,
+    Observation,
     PixelGrid,
     Rates,
     ZeroPoint,
@@ -29,7 +31,7 @@ from optixstuff import (
     require_concrete_offset,
 )
 
-from chargedup.coupling import InterpixelCapacitance
+from chargedup.coupling import InterpixelCapacitance, apply_kernel
 from chargedup.readout import AbstractReadout, CoaddedReadout
 from chargedup.response import ChargeResponse, diffusion_margin_px, sample_pixels
 
@@ -59,6 +61,67 @@ def _require_flat(flat: Array, support: ArrayLike | None) -> None:
             raise ValueError("flat must average to one over flat_support")
 
 
+class _IPCInformation(AbstractInformation):
+    """Rate slopes before IPC and Gaussian weights on the measured pixels.
+
+    Attributes:
+        kernel: IPC coupling kernel.
+        mean_rate: Slope of the mean with respect to rate, before coupling.
+        shot_rate: Slope of the shot variance with respect to rate, before coupling.
+        active_rate: Pixels whose rate tangent is admitted.
+        inverse_sigma: Inverse marginal standard deviation, zero where unused.
+        variance_weight: Variance whitening weight 1 / (sqrt(2) v), zero where unused.
+    """
+
+    kernel: Array
+    mean_rate: Array
+    shot_rate: Array
+    active_rate: Array
+    inverse_sigma: Array
+    variance_weight: Array
+
+    @override
+    def factor(self, d_rate, d_offset=None) -> Array:
+        """Whiten the coupled mean and marginal variance directions.
+
+        Args:
+            d_rate: Rate tangent before coupling, in electron/s.
+            d_offset: Electronic offset tangent in electrons, or None.
+
+        Returns:
+            Whitened mean and variance components, stacked on axis 0.
+        """
+        # Discard placeholder tangents before they can reach a neighbor.
+        rate = jnp.where(self.active_rate, d_rate, 0.0)
+        mean = apply_kernel(self.mean_rate * rate, self.kernel)
+        variance = apply_kernel(self.shot_rate * rate, self.kernel**2)
+        if d_offset is not None:
+            mean = mean + d_offset
+        weighted = jnp.stack(
+            (mean * self.inverse_sigma, variance * self.variance_weight)
+        )
+        return jnp.where(self.inverse_sigma != 0, weighted, 0.0)
+
+    @override
+    def factor_transpose(self, vector) -> tuple[Array, Array]:
+        """Reverse both zero-padded convolutions before applying the rate slopes.
+
+        Args:
+            vector: Whitened mean and variance components, stacked on axis 0.
+
+        Returns:
+            The rate cotangent and the electronic offset cotangent.
+        """
+        mean, variance = jnp.where(self.inverse_sigma != 0, vector, 0.0)
+        offset = mean * self.inverse_sigma
+        reverse = self.kernel[::-1, ::-1]
+        rate = self.mean_rate * apply_kernel(offset, reverse)
+        rate += self.shot_rate * apply_kernel(
+            variance * self.variance_weight, reverse**2
+        )
+        return jnp.where(self.active_rate, rate, 0.0), offset
+
+
 class IntegratingDetector(AbstractGaussianDetector):
     """A detector that integrates charge: pixel response, flat, coupling, gain.
 
@@ -74,7 +137,7 @@ class IntegratingDetector(AbstractGaussianDetector):
     draws carry (``K diag(v) K^T``) and the scores, which use the marginal
     variance, omit. Aperture rates cannot carry a per-pixel flat, the weights
     ``K^T w`` or a ramp law, so ``aperture_reducible`` is False for a detector
-    with any of them and the calculator refuses it.
+    with any of them and both the calculator and direct aperture moments refuse it.
 
     Attributes:
         law: The scores are Gaussian with the model's first two moments.
@@ -370,6 +433,12 @@ class IntegratingDetector(AbstractGaussianDetector):
             status=rates.status,
         )
 
+    def _charge_moments(self, rates: Rates, plan: FramePlan) -> tuple[Array, Array]:
+        """Pixel-local moments including the flat, before IPC and read noise."""
+        return self.readout.charge_moments(
+            self._photocharge(rates), plan, **self._noise()
+        )
+
     @override
     def mean_and_variance(
         self,
@@ -387,7 +456,8 @@ class IntegratingDetector(AbstractGaussianDetector):
         CIC. The covariance between neighbours is not in the variance.
 
         Args:
-            rates: Collected per-pixel rates in electron/s, before flat and coupling.
+            rates: Collected per-pixel rates in electron/s, before flat and coupling,
+                or aperture rates when ``aperture_reducible`` is true.
             plan: Frame time and count per band.
             offset: Electronic pedestal added to the mean in electrons.
             variance: Reserved; this detector's model supplies its variance.
@@ -397,18 +467,19 @@ class IntegratingDetector(AbstractGaussianDetector):
             Mean and variance, each ``(W, *spatial)``.
 
         Raises:
-            ValueError: If a delivered variance is passed.
+            ValueError: If aperture rates are unsupported or a delivered variance
+                is passed.
         """
         if rates.n_pix is not None or rates.variance is not None:
+            if not self.aperture_reducible:
+                raise ValueError(f"{type(self).__name__} is not aperture_reducible")
             return super().mean_and_variance(
                 rates, plan, offset=offset, variance=variance, sum_bands=sum_bands
             )
         require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
-        mean, shot = self.readout.charge_moments(
-            self._photocharge(rates), plan, **self._noise()
-        )
+        mean, shot = self._charge_moments(rates, plan)
         if self.ipc is not None:
             mean, shot = self.ipc.couple(mean), self.ipc.couple_variance(shot)
         var = shot + self.readout.read_variance(plan, shot, self.read_noise_e_rms)
@@ -418,6 +489,56 @@ class IntegratingDetector(AbstractGaussianDetector):
         if sum_bands:
             return jnp.sum(mean, axis=0), jnp.sum(var, axis=0)
         return mean, var
+
+    @override
+    def information(
+        self, observation: Observation, rates: Rates, *, offset=None
+    ) -> AbstractInformation:
+        """Return the Gaussian factor for rate and electronic offset images.
+
+        IPC mixes the mean and shot derivatives with different taps. The
+        electronic offset enters only the mean, after mixing.
+
+        Args:
+            observation: Observed exposure scored by this detector.
+            rates: Collected per-pixel rates in electron/s.
+            offset: Electronic pedestal in electrons, or None for none.
+
+        Returns:
+            The expected Gaussian information operator for the rates.
+        """
+        if self.ipc is None:
+            return super().information(observation, rates, offset=offset)
+
+        prepared, observed, offset, bits, active = self._scoring_inputs(
+            observation, rates, offset
+        )
+        _, variance, law_bits = self._gaussian_moments(
+            observation, prepared, observed, offset
+        )
+        status = rates.status | jnp.bitwise_or.reduce(
+            jnp.where(observation.valid, bits | law_bits, 0), axis=None
+        )
+        use = observation.valid & (status == 0)
+        safe = jnp.where(use, variance, 1.0)
+
+        # A single all-ones JVP gives the diagonal slopes only before coupling.
+        def charge(rate):
+            inputs = eqx.tree_at(lambda record: record.planet, prepared, rate)
+            return self._charge_moments(inputs, observation.plan)
+
+        _, (mean_rate, shot_rate) = jax.jvp(
+            charge, (prepared.planet,), (jnp.ones_like(prepared.planet),)
+        )
+        return _IPCInformation(
+            self.ipc.kernel,
+            mean_rate,
+            shot_rate,
+            active & (status == 0),
+            jnp.where(use, jax.lax.rsqrt(safe), 0.0),
+            jnp.where(use, 1.0 / (jnp.sqrt(2.0) * safe), 0.0),
+            status=status,
+        )
 
     @override
     def draw(

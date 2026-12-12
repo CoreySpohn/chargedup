@@ -1,6 +1,7 @@
 """IntegratingDetector: gain provenance, calculator inverse and base contract."""
 
 import ineedvalidation as vv
+import jax
 import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
@@ -29,10 +30,10 @@ MODE = "coadded"  # the label of the default readout
 ELECTRONS = 391.0  # one second of the pixel under test
 
 
-def _detector(gain, **kwargs):
+def _detector(gain, *, shape=(4, 4), **kwargs):
     return IntegratingDetector(
         pixel_scale_arcsec=PIXEL_ARCSEC,
-        shape=(4, 4),
+        shape=shape,
         gain_e_per_dn=gain,
         **kwargs,
     )
@@ -191,32 +192,34 @@ def test_t4_exposure_time_inverse_with_read_noise(precision):
     )
 
 
-@pytest.mark.parametrize("what", ["flat", "ipc"])
-def test_aperture_rates_refused_with_flat_or_coupling(what, precision):
-    """A flat or a coupling makes the detector not aperture-reducible.
+@pytest.mark.parametrize("what", ["flat", "ipc", "ramp"])
+def test_aperture_rates_refused_for_pixel_laws(what, precision):
+    """The calculator and direct moments require an aperture-reducible detector.
 
-    The calculator then refuses it.
-
-    Aperture rates cannot carry a per-pixel flat or the weights K^T w.
-
-    Fails if the detector advertises aperture sums while a flat or a coupling is
-    installed, or stops advertising them without either.
+    Fails if either path silently uses ordinary coadds for a flat, IPC or ramp.
 
     Args:
-        what: Which per-pixel effect is installed.
+        what: Which detector effect is installed.
         precision: Active floating-point dtype.
     """
-    kwargs = (
-        dict(flat=jnp.ones((4, 4)))
-        if what == "flat"
-        else dict(ipc=InterpixelCapacitance(jnp.zeros((3, 3)).at[0, 1].set(0.02)))
-    )
-    detector = _detector(1.0, **kwargs)
+    if what == "flat":
+        kwargs = dict(flat=jnp.ones((1, 1), dtype=precision))
+    elif what == "ipc":
+        kwargs = dict(ipc=InterpixelCapacitance([[0.0, 0.0, 0.1]]))
+    else:
+        kwargs = dict(readout=RampReadout(4))
+    detector = _detector(1.0, shape=(1, 1), **kwargs)
     rates = Rates(
         (BAND,), "electron", planet=jnp.full((1,), 2.0, dtype=precision), n_pix=1
     )
-    assert _detector(1.0).aperture_reducible
+    plain = _detector(1.0, shape=(1, 1))
+    assert plain.aperture_reducible
+    plan = FramePlan(1.0, 1)
+    mean, var = plain.mean_and_variance(rates, plan)
+    assert mean[0] == var[0] == 2.0
     assert not detector.aperture_reducible
+    with pytest.raises(ValueError, match="aperture_reducible"):
+        detector.mean_and_variance(rates, plan)
     with pytest.raises(ValueError, match="aperture_reducible"):
         ox.exposure_time(
             rates,
@@ -225,6 +228,69 @@ def test_aperture_rates_refused_with_flat_or_coupling(what, precision):
             frame_time_s=10.0,
             post_processing=ox.PostProcessing(background_variance_factor=1.0),
         )
+
+
+@pytest.mark.float64_only(reason="Gaussian information requires float64")
+def test_ipc_information_matches_dense_fisher(precision):
+    """Fails if IPC drops a neighbor, squares the wrong taps or misses an adjoint.
+
+    Allow four ulps for whitening the impulse and 32 at the peak for the two
+    differently ordered sums of products in the joint rate and offset action.
+    """
+    impulse = jnp.zeros((1, 3, 3), dtype=precision).at[0, 1, 1].set(1.0)
+    rates = Rates((BAND,), "electron", planet=impulse)
+    observation = ox.Observation(
+        observed=impulse,
+        valid=jnp.ones_like(impulse, dtype=bool),
+        variance=None,
+        plan=FramePlan(1.0, 1),
+        observable="electron",
+        variance_source="model",
+        built_at=(),
+        bands=(BAND,),
+    )
+    flat = jnp.linspace(0.6, 1.4, 9, dtype=precision).reshape(3, 3)
+    ipc = InterpixelCapacitance([[0.0, 0.0, 0.1]])
+    kwargs = dict(shape=(3, 3), read_noise_e_rms=1.0, ipc=ipc, flat=flat)
+    detector = _detector(1.0, **kwargs)
+    factor = detector.information(observation, rates).factor(impulse)
+    assert detector.has_information and detector.has_factor
+    # The center flat is one. The neighbor has unit read variance plus 0.1**2.
+    expected = 0.1 / np.sqrt(1.01)
+    np.testing.assert_allclose(
+        factor[0, 0, 1, 2], expected, rtol=0, atol=ulps(4, expected)
+    )
+
+    # A ramp gives distinct mean and shot slopes even at unit excess noise.
+    ramp = _detector(1.0, readout=RampReadout(4), **kwargs)
+    base = jnp.stack((1.0 + impulse, jnp.full_like(impulse, 0.25)))
+
+    def moments(point):
+        inputs = Rates((BAND,), "electron", planet=point[0])
+        return ramp.mean_and_variance(inputs, observation.plan, offset=point[1])
+
+    variance = moments(base)[1].ravel()
+    mean_jac, var_jac = jax.jacfwd(moments)(base)
+    mean_jac = mean_jac.reshape(variance.size, base.size)
+    var_jac = var_jac.reshape(variance.size, base.size)
+    fisher = mean_jac.T @ (mean_jac / variance[:, None])
+    fisher += 0.5 * var_jac.T @ (var_jac / variance[:, None] ** 2)
+
+    rates = Rates((BAND,), "electron", planet=base[0])
+    info = ramp.information(observation, rates, offset=base[1])
+    assert info.status == 0
+    directions = jax.random.normal(jax.random.key(0), (3, *base.shape), dtype=precision)
+    directions = directions.at[0, 1].set(0.0)
+    actual = jnp.stack(
+        jax.vmap(info.product)(directions[:, 0], directions[:, 1]), axis=1
+    )
+    reference = directions.reshape(3, -1) @ fisher.T
+    np.testing.assert_allclose(
+        actual.reshape(reference.shape),
+        reference,
+        rtol=0,
+        atol=ulps(32, jnp.max(jnp.abs(reference))),
+    )
 
 
 def test_plain_detector_matches_the_optixstuff_head(precision):
