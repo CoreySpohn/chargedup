@@ -1,8 +1,20 @@
 {
  "exec_s": 0.0,
- "files": {},
+ "files": {
+  "tests/test_detector.py": 105,
+  "tests/test_native_rate.py": 250,
+  "tests/test_pixel_response.py": 85,
+  "tests/test_ramp.py": 116,
+  "tests/test_statistics.py": 50
+ },
  "lane": "float32",
- "lowered_kb": {},
- "programs_total": 0,
- "unique_programs": 0
+ "lowered_kb": {
+  "tests/test_detector.py": 249,
+  "tests/test_native_rate.py": 629,
+  "tests/test_pixel_response.py": 188,
+  "tests/test_ramp.py": 301,
+  "tests/test_statistics.py": 156
+ },
+ "programs_total": 606,
+ "unique_programs": 595
 }
