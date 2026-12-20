@@ -194,7 +194,7 @@ def _ramp_weights(
 class RampReadout(AbstractReadout):
     """Up-the-ramp readout: groups of averaged frames and their least-squares slope.
 
-    The pattern follows the NIRCam convention: an integration is a reset, then
+    An integration starts with a reset, followed by
     ``n_groups`` groups, each the average of ``n_frames_per_group`` consecutive
     frames, with ``n_drops`` skipped frames between groups. The count of
     electrons reported is the slope of the equally weighted straight-line fit to
