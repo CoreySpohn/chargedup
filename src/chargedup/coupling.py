@@ -155,10 +155,7 @@ class InterpixelCapacitance(eqx.Module):
             raise ValueError("the deconvolution kernel has no inverse")
         inverse = np.fft.ifft2(1 / transfer).real
         sy, sx = support[0] // 2, support[1] // 2
-        forward = np.zeros(support)
-        for a in range(support[0]):
-            for b in range(support[1]):
-                forward[a, b] = inverse[(a - sy) % size, (b - sx) % size]
+        forward = inverse[_periodic_indices(support, size)]
         forward[sy, sx] = 0.0
         forward[sy, sx] = 1.0 - forward.sum()
         coupling = cls(forward)
@@ -194,11 +191,13 @@ class InterpixelCapacitance(eqx.Module):
         return apply_kernel(variance, self.kernel**2)
 
 
+def _periodic_indices(shape: tuple[int, int], size: int):
+    """Index a rectangular kernel with its center at the periodic origin."""
+    return np.ix_(*((np.arange(n) - n // 2) % size for n in shape))
+
+
 def _embed(kernel: np.ndarray, size: int) -> np.ndarray:
     """Place a centred odd kernel on a periodic array with its centre at the origin."""
     big = np.zeros((size, size))
-    cy, cx = kernel.shape[0] // 2, kernel.shape[1] // 2
-    for a in range(kernel.shape[0]):
-        for b in range(kernel.shape[1]):
-            big[(a - cy) % size, (b - cx) % size] = kernel[a, b]
+    big[_periodic_indices(kernel.shape, size)] = kernel
     return big

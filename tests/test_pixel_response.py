@@ -54,11 +54,12 @@ def test_t1_absolute_uniform_illumination(q, measure, precision):
 
     Fails if fine-cell energies are decimated instead of integrated (values low by
     q squared: 4, 9, 16) or the native pixel area is not restored on the density
-    path (wrong by the area, 1.4e-3). Expected value from primitives, I0 times
+    path (wrong by the area, 1.4e-3), or the inverse FFT assumes an even width
+    for the 21-column fine grid. Expected value from primitives, I0 times
     the product of the two basis lengths. Tolerance: floating-point, 16 ulps (the
     FFT pair of a one-bin spectrum), measured below 6 in both lanes.
     """
-    native = _native((8, 6), (3.5, 2.5))
+    native = _native((8, 7), (3.5, 2.5))
     fine = _fine(native, q)
     i0 = 3.7
     expected = i0 * AREA_BASIS[0] * AREA_BASIS[1]

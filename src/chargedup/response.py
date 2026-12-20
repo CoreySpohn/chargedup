@@ -7,6 +7,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff import Image, Measure, PixelGrid, require_band_limit
 
@@ -268,22 +269,35 @@ def sample_pixels(
     ny_f, nx_f = data.shape[-2:]
     ny, nx = grid.shape
 
-    cycles_x = np.fft.fftfreq(nx_f)
+    cycles_x = np.fft.rfftfreq(nx_f)
     cycles_y = np.fft.fftfreq(ny_f)
     multiplier = response.multiplier(cycles_x * qx, cycles_y * qy, pixel_pitch_um)
-    # Shift theorem: the filtered field at a fractional index n + d.
-    ramp_x = jnp.exp(2j * jnp.pi * jnp.asarray(cycles_x * dx, dtype=multiplier.dtype))
-    ramp_y = jnp.exp(2j * jnp.pi * jnp.asarray(cycles_y * dy, dtype=multiplier.dtype))
-    keep_x = np.ones(nx_f) if nx_f % 2 else np.where(np.arange(nx_f) == nx_f // 2, 0, 1)
-    keep_y = np.ones(ny_f) if ny_f % 2 else np.where(np.arange(ny_f) == ny_f // 2, 0, 1)
-    transfer = (
-        multiplier
-        * ramp_y[:, None]
-        * ramp_x[None, :]
-        * jnp.asarray(keep_y[:, None] * keep_x[None, :], dtype=multiplier.dtype)
+
+    def phase(cycles, shift, length):
+        """Build the static grid shift with the Nyquist bin suppressed.
+
+        Args:
+            cycles: FFT frequencies along the axis, in cycles per sample.
+            shift: Grid shift along the axis, in samples.
+            length: Transform length along the axis.
+
+        Returns:
+            The phase ramp, zero at the Nyquist bin of an even length.
+        """
+        ramp = np.exp(2j * np.pi * cycles * shift)
+        if length % 2 == 0:
+            ramp[length // 2] = 0
+        return like(ramp, multiplier)
+
+    ramp_x = phase(cycles_x, dx, nx_f)
+    ramp_y = phase(cycles_y, dy, ny_f)
+    transfer = multiplier * ramp_y[:, None] * ramp_x[None, :]
+    # The even response and conjugate phases give a real spatial filter.
+    spectrum = jnp.fft.rfft2(data.real)
+    filtered = jnp.fft.irfft2(
+        spectrum * transfer.astype(spectrum.dtype), s=(ny_f, nx_f)
     )
-    filtered = jnp.fft.ifft2(jnp.fft.fft2(data) * transfer.astype(_complex_of(data)))
-    sampled = filtered.real[
+    sampled = filtered[
         ...,
         ny0 : ny0 + qy * (ny - 1) + 1 : qy,
         nx0 : nx0 + qx * (nx - 1) + 1 : qx,
@@ -297,8 +311,3 @@ def sample_pixels(
         "nearest",
         footprint="box",
     )
-
-
-def _complex_of(data):
-    """Complex dtype of the same precision as a real array."""
-    return jnp.result_type(data.dtype, jnp.complex64)

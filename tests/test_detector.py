@@ -12,7 +12,12 @@ from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 from optixstuff import FramePlan, Rates
 
-from chargedup import IntegratingDetector, InterpixelCapacitance, RampReadout
+from chargedup import (
+    CoaddedReadout,
+    IntegratingDetector,
+    InterpixelCapacitance,
+    RampReadout,
+)
 
 PIXEL_ARCSEC = 0.02
 OMEGA_SR = (PIXEL_ARCSEC * arcsec2rad) ** 2
@@ -314,8 +319,23 @@ def test_plain_detector_matches_the_optixstuff_head(precision):
     )
     plan = FramePlan(5.0, 4)
     rate = jnp.asarray(np.linspace(0.5, 9.0, 16).reshape(1, 4, 4), dtype=precision)
-    rates = Rates((BAND,), "electron", planet=rate)
+    rates = Rates((BAND,), "electron", planet=rate, thermal=0.25)
     mine = IntegratingDetector(**kwargs).mean_and_variance(rates, plan)
     base = ox.Detector(**kwargs).mean_and_variance(rates, plan)
     for a, b in zip(mine, base, strict=True):
         np.testing.assert_allclose(a, b, rtol=ulps(4, 1.0), atol=0)
+
+
+def test_coadded_subclass_gets_total_photocharge():
+    """Fails if plain pixels bypass a custom readout or give it only planet flux."""
+
+    class DoubleCharge(CoaddedReadout):
+        def charge_moments(self, rates, plan, **noise):
+            charge = rates.planet * plan.live_time_s
+            return 2 * charge, 4 * charge
+
+    detector = _detector(1.0, readout=DoubleCharge(), read_noise_e_rms=1.0)
+    rates = Rates((BAND,), "electron", planet=[2.0], thermal=3.0)
+    mean, var = detector.mean_and_variance(rates, FramePlan(1.0, 1))
+    np.testing.assert_array_equal(mean, [10.0])
+    np.testing.assert_array_equal(var, [21.0])

@@ -184,10 +184,11 @@ def _ramp_weights(
     start = np.arange(n_groups) * group_step
     u = start + (nf + 1) / 2.0
     w = (u - u.mean()) / np.sum((u - u.mean()) ** 2)
-    c = np.zeros(n_total)
-    for g in range(n_groups):
-        for m in range(start[g] + 1, start[g] + nf + 1):
-            c[:m] += w[g] / nf
+    # Index zero is the first frame after reset. Each increment contributes
+    # to its own read and all later reads, including across dropped frames.
+    frame_weights = np.zeros(n_total)
+    frame_weights[start[:, None] + np.arange(nf)] = w[:, None] / nf
+    c = np.cumsum(frame_weights[::-1])[::-1]
     return c, float(np.sum(c**2)), float(np.sum(w**2) / nf)
 
 

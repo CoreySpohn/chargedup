@@ -1,22 +1,22 @@
 {
  "exec_s": 0.0,
  "files": {
-  "tests/test_detector.py": 105,
-  "tests/test_native_rate.py": 265,
-  "tests/test_offsets.py": 61,
-  "tests/test_pixel_response.py": 94,
-  "tests/test_ramp.py": 115,
-  "tests/test_statistics.py": 47
+  "tests/test_detector.py": 107,
+  "tests/test_native_rate.py": 332,
+  "tests/test_offsets.py": 66,
+  "tests/test_pixel_response.py": 116,
+  "tests/test_ramp.py": 152,
+  "tests/test_statistics.py": 98
  },
  "lane": "float32",
  "lowered_kb": {
-  "tests/test_detector.py": 260,
-  "tests/test_native_rate.py": 719,
-  "tests/test_offsets.py": 178,
-  "tests/test_pixel_response.py": 217,
-  "tests/test_ramp.py": 319,
-  "tests/test_statistics.py": 149
+  "tests/test_detector.py": 290,
+  "tests/test_native_rate.py": 955,
+  "tests/test_offsets.py": 204,
+  "tests/test_pixel_response.py": 298,
+  "tests/test_ramp.py": 445,
+  "tests/test_statistics.py": 307
  },
- "programs_total": 687,
- "unique_programs": 666
+ "programs_total": 871,
+ "unique_programs": 682
 }

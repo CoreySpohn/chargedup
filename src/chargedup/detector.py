@@ -351,13 +351,30 @@ class IntegratingDetector(AbstractGaussianDetector):
                 f"the crop of shape {tuple(shape)} at {(row, column)} with margin "
                 f"{margin} is not inside the {self.shape} detector"
             )
-        base = (
-            jnp.ones(self.shape, dtype=dtype or float_dtype())
-            if self.flat is None
-            else self.flat
-        )
-        padded = jnp.pad(base, margin)
-        return padded[row : row + ny + 2 * margin, column : column + nx + 2 * margin]
+
+        def span(origin, length, limit):
+            """Split a padded axis into its detector slice and off-detector widths.
+
+            Args:
+                origin: First detector index of the window on this axis.
+                length: Window length on this axis.
+                limit: Detector length on this axis.
+
+            Returns:
+                The detector slice and the (before, after) zero-padding widths.
+            """
+            low, high = origin - margin, origin + length + margin
+            start, stop = max(0, low), min(limit, high)
+            return slice(start, stop), (start - low, high - stop)
+
+        y, pad_y = span(row, ny, dy)
+        x, pad_x = span(column, nx, dx)
+        if self.flat is None:
+            inside = (y.stop - y.start, x.stop - x.start)
+            patch = jnp.ones(inside, dtype=dtype or float_dtype())
+        else:
+            patch = self.flat[y, x]
+        return jnp.pad(patch, (pad_y, pad_x))
 
     @override
     def native_rate(
@@ -435,9 +452,12 @@ class IntegratingDetector(AbstractGaussianDetector):
 
     def _charge_moments(self, rates: Rates, plan: FramePlan) -> tuple[Array, Array]:
         """Pixel-local moments including the flat, before IPC and read noise."""
-        return self.readout.charge_moments(
-            self._photocharge(rates), plan, **self._noise()
-        )
+        # The built-in coadd sums the components itself. Keep read noise separate
+        # so an overflowing read variance stays infinite, and give custom laws
+        # their usual single photocharge component.
+        if not self.aperture_reducible or type(self.readout) is not CoaddedReadout:
+            rates = self._photocharge(rates)
+        return self.readout.charge_moments(rates, plan, **self._noise())
 
     @override
     def mean_and_variance(
