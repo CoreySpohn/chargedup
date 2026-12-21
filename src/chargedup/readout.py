@@ -313,11 +313,13 @@ class RampReadout(AbstractReadout):
         frame_time, count, _ = self._times(plan, rate)
         coefficients = jnp.asarray(self._coefficients()[0], dtype=rate.dtype)
         # Integrations are independent, so the increment of a frame summed over
-        # them is Poisson with their total mean.
+        # them is Poisson with their total mean. JAX's default float32
+        # rejection test distorts the variance at high counts.
         increments = jax.random.poisson(
             key,
             (rate * frame_time * count)[None],
             shape=coefficients.shape + rate.shape,
+            method="approximate",
         ).astype(rate.dtype)
         weights = coefficients.reshape(coefficients.shape + (1,) * rate.ndim)
         return self.effective_frames * jnp.sum(weights * increments, axis=0)

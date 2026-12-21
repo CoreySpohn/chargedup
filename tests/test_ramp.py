@@ -240,6 +240,24 @@ def test_t8_draws_follow_the_law_and_the_mutants_do_not(precision, case, ipc):
 
 
 @vv.case("detector-ramp", "code-verification")
+def test_high_count_ramp_draw_moments():
+    """Fails if float32 rejection sampling suppresses bright ramp shot noise.
+
+    Two single-frame groups isolate one Poisson increment. Test both moments
+    within five standard errors, using the same kurtosis estimate as T8c.
+    """
+    pattern = (2, 1, 0)
+    shape = (200, 200)
+    mean = 1e7
+    detector = _detector(pattern, shape=shape)
+    rates = _rates(mean / FRAME_S, shape)
+    _, sample = _ramp_exposure(detector, jax.random.key(0), rates, _plan(pattern))
+    draws = np.asarray(sample, dtype=np.float64)
+    assert abs(draws.mean() - mean) < 5 * np.sqrt(mean / draws.size)
+    assert abs(draws.var(ddof=1) / mean - 1) < _sample_band(draws, mean)
+
+
+@vv.case("detector-ramp", "code-verification")
 def test_t8_bands_integrations_and_dark_current_align(precision):
     """T8d: per-band plans, integration counts and dark current enter as stated.
 
