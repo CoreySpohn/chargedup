@@ -60,22 +60,28 @@ class InterpixelCapacitance(eqx.Module):
 
     Attributes:
         neighbours: Taps ``(ky, kx)``, odd by odd, non-negative, whose centre
-            entry is zero (the centre tap is implied).
+            entry is zero (the center tap is implied).
+        fitted_taps: Optional boolean mask of positions that may change in a fit,
+            including taps that are currently zero.
     """
 
     neighbours: Array = eqx.field(converter=as_float_leaf)
+    fitted_taps: Array | None
 
-    def __init__(self, neighbours):
+    def __init__(self, neighbours, *, fitted_taps=None):
         """Store the neighbour taps with the centre entry cleared.
 
         Args:
             neighbours: Taps ``(ky, kx)``, odd by odd. Whatever sits in the
-                centre entry is replaced by zero.
+                center entry is replaced by zero.
+            fitted_taps: Boolean mask matching the taps. Declare every free
+                neighbor before tracing. The center depends on all of them.
         """
         taps = as_float_leaf(neighbours)
         if taps.ndim == 2 and all(n % 2 == 1 for n in taps.shape):
             taps = taps.at[taps.shape[0] // 2, taps.shape[1] // 2].set(0.0)
         self.neighbours = taps
+        self.fitted_taps = None if fitted_taps is None else jnp.asarray(fitted_taps)
 
     def __check_init__(self):
         """Validate the support and the physical range of concrete taps.
@@ -87,6 +93,10 @@ class InterpixelCapacitance(eqx.Module):
         taps = self.neighbours
         if taps.ndim != 2 or any(n % 2 == 0 for n in taps.shape):
             raise ValueError("neighbours must be an odd-by-odd array of taps")
+        if self.fitted_taps is not None and (
+            self.fitted_taps.dtype != jnp.bool_ or self.fitted_taps.shape != taps.shape
+        ):
+            raise ValueError("fitted_taps must be a boolean mask matching neighbours")
         if is_concrete(taps):
             values = np.asarray(taps)
             if not np.all(np.isfinite(values) & (values >= 0)):
@@ -100,6 +110,16 @@ class InterpixelCapacitance(eqx.Module):
         taps = jnp.asarray(self.neighbours)
         cy, cx = taps.shape[0] // 2, taps.shape[1] // 2
         return taps.at[cy, cx].set(1.0 - (jnp.sum(taps) - taps[cy, cx]))
+
+    @property
+    def footprint(self) -> Array:
+        """Forward charge support, including potential changes of the center."""
+        fixed = self.kernel != 0
+        if self.fitted_taps is None:
+            return fixed
+        cy, cx = (n // 2 for n in fixed.shape)
+        fitted = self.fitted_taps.at[cy, cx].set(jnp.any(self.fitted_taps))
+        return fixed | fitted
 
     @classmethod
     def from_kernel(cls, kernel) -> "InterpixelCapacitance":

@@ -13,10 +13,11 @@ from jaxtyping import Array
 from optixstuff import (
     FramePlan,
     Rates,
-    align_band,
+    align_offset,
     coadded_draw,
     coadded_moments,
     moment_rate,
+    per_pixel_rate,
 )
 
 
@@ -147,12 +148,10 @@ class CoaddedReadout(AbstractReadout):
 
     @override
     def read_variance(self, plan, like, read):
-        return _frames(plan.n_frames, like) * jnp.asarray(read, dtype=like.dtype) ** 2
-
-
-def _frames(value, like: Array) -> Array:
-    """A scalar or ``(W,)`` plan field aligned with ``like`` and cast to its dtype."""
-    return align_band(jnp.asarray(value, dtype=like.dtype), like.ndim)
+        return (
+            align_offset(plan.n_frames.astype(like.dtype), like.shape)
+            * jnp.asarray(read, dtype=like.dtype) ** 2
+        )
 
 
 @functools.cache
@@ -292,16 +291,16 @@ class RampReadout(AbstractReadout):
 
     def _times(self, plan: FramePlan, like: Array) -> tuple[Array, Array, Array]:
         """Detector frame time, integration count and effective time (s), per band."""
-        frame_time = _frames(plan.frame_time_s, like) / self.frames_per_ramp
-        count = _frames(plan.n_frames, like)
+        frame_time = (
+            align_offset(plan.frame_time_s.astype(like.dtype), like.shape)
+            / self.frames_per_ramp
+        )
+        count = align_offset(plan.n_frames.astype(like.dtype), like.shape)
         return frame_time, count, self.effective_frames * frame_time
-
-    def _rate(self, rates: Rates, dark) -> Array:
-        return moment_rate(rates) + jnp.asarray(dark)
 
     @override
     def charge_moments(self, rates, plan, *, dark, cic, excess):
-        rate = self._rate(rates, dark)
+        rate = moment_rate(rates) + jnp.asarray(dark)
         frame_time, count, effective = self._times(plan, rate)
         mean = rate * effective * count
         _, shot_term, _ = self._coefficients()
@@ -310,7 +309,7 @@ class RampReadout(AbstractReadout):
 
     @override
     def draw_charge(self, key, rates, plan, *, dark, cic, excess):
-        rate = jnp.maximum(self._rate(rates, dark), 0.0)
+        rate = per_pixel_rate(rates) + jnp.asarray(dark)
         frame_time, count, _ = self._times(plan, rate)
         coefficients = jnp.asarray(self._coefficients()[0], dtype=rate.dtype)
         # Integrations are independent, so the increment of a frame summed over
@@ -325,7 +324,7 @@ class RampReadout(AbstractReadout):
 
     @override
     def read_variance(self, plan, like, read):
-        count = _frames(plan.n_frames, like)
+        count = align_offset(plan.n_frames.astype(like.dtype), like.shape)
         _, _, read_term = self._coefficients()
         return (
             (self.effective_frames**2)

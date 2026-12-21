@@ -14,6 +14,8 @@
 
 `IntegratingDetector` collects an optical field over the pixels (box and charge diffusion as one Fourier multiplier on the band-limited oversampled intensity), then applies the flat, inter-pixel capacitance, read noise and gain in a fixed order, with the exact marginal variance and correlated draws. `CoaddedReadout` is the readout law of a sum of whole frames.
 
+`EMCCDDetector` counts frames above a strict output threshold using a float64 binomial law. `OffsetNoiseDetector` models a single-band rate image with correlated read offsets. See the [detector laws and input masks](docs/index.md) for units and binding requirements.
+
 ## Installation
 
 ```bash

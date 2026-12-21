@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import equinox as eqx
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -463,7 +464,8 @@ def test_singular_capacitance_has_finite_information():
     info = det.information(obs, rates(unit))
     assert info.status == ox.INFEASIBLE_RATE
     assert jnp.all(jnp.isfinite(info.inverse))
-    assert all(jnp.all(jnp.isfinite(part)) for part in info.product(unit))
+    for part in info.product(unit):
+        np.testing.assert_array_equal(part, 0.0)
 
 
 @FLOAT64
@@ -1071,3 +1073,39 @@ def test_alternating_draws_against_dense_covariance():
     error = np.abs(np.cov(samples, rowvar=False) - cov)
     sigma = np.sqrt((np.outer(diagonal, diagonal) + cov**2) / (n - 1))
     assert np.all(error <= 6 * sigma)
+
+
+@eqx.filter_jit
+def _mode_scores(detector, obs, rate, offset):
+    """Test-only copy of the former solve and normalization for a regular fit."""
+    base = detector._retained(obs, rate, offset)
+
+    def solve(gram, projected):
+        lower = jnp.linalg.cholesky(jnp.eye(gram.shape[0], dtype=gram.dtype) + gram)
+        modes = jax.scipy.linalg.cho_solve((lower, True), projected)
+        return modes, modes @ modes, 2 * jnp.log(jnp.diag(lower)).sum()
+
+    modes, penalty, log_cap = base.readout._on_modes(
+        solve, base.gram, base.readout.project(base.weight * base.residual)
+    )
+    fitted = base.readout.expand(modes, base.n_rows)
+    delta = base.residual - jnp.where(base.weight > 0, fitted, 0.0)
+    quadratic = jnp.sum((jnp.sqrt(base.weight) * delta) ** 2) + penalty
+    log_det = jnp.log(base.diagonal).sum() + log_cap
+    old = -0.5 * (quadratic + log_det + obs.valid.sum() * np.log(2 * np.pi))
+    return detector.log_prob(obs, rate, offset=offset), old
+
+
+@FLOAT64
+@vv.regression
+def test_mode_solve_parity(density_case):
+    """Fails if the Gram matrix gains the identity twice or the mode penalty moves."""
+    detector, obs, base, offset, mask = density_case
+    for rms in (0.0, 0.75):
+        trial = eqx.tree_at(
+            lambda d: d.offsets.alternating_rms, detector, jnp.asarray(rms)
+        )
+        actual, previous = _mode_scores(
+            trial, replace(obs, valid=mask), rates(base), jnp.asarray(offset)
+        )
+        np.testing.assert_array_equal(actual, previous)

@@ -1,7 +1,7 @@
 """Pixel response of a detector: the box and charge diffusion on a fine field."""
 
 import math
-from typing import ClassVar, NamedTuple
+from typing import ClassVar
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -12,87 +12,11 @@ from jaxtyping import Array
 from optixstuff import Image, Measure, PixelGrid, require_band_limit
 
 DIFFUSION_MARGIN_WIDTHS = 5.0
-GRID_RATIO_RTOL = 1e-9  # tol: algorithm, grid bases are built from exact integer ratios
 """Diffusion widths of real field a fine image must hold beyond the target grid.
 
 The edge test (a bright source at the crop edge) converges flux to 1e-5 and
 centroid to 1e-4 pixel at four widths; five widths give 3e-11 and 5e-10, so the
 margin keeps one width of slack."""
-
-
-class Refinement(NamedTuple):
-    """How a fine grid samples a native grid.
-
-    Attributes:
-        factor: Fine samples per native pixel along ``(x, y)``.
-        start: Integer fine index of the first native pixel centre, ``(x, y)``.
-        phase: Fractional fine-sample offset of the pixel centres, ``(x, y)``, in
-            ``[0, 1)``: a centre sits at ``start + phase + factor * k``.
-    """
-
-    factor: tuple[int, int]
-    start: tuple[int, int]
-    phase: tuple[float, float]
-
-
-def refinement(fine: PixelGrid, native: PixelGrid) -> Refinement:
-    """Derive the integer refinement and sampling phase of ``fine`` over ``native``.
-
-    Both come from the two bases and centres, never from a bare integer or the
-    parity of the factor. The fine grid must share the native grid's frame and
-    unit, have its basis divided by an integer along each pixel index axis, and
-    contain every native pixel centre inside its array.
-
-    Args:
-        fine: Oversampled grid of the continuous field.
-        native: Target detector grid.
-
-    Returns:
-        The factors, first fine index and phase per axis.
-
-    Raises:
-        ValueError: If the grids are not one refined from the other.
-    """
-    if (fine.unit, fine.frame, fine.orientation) != (
-        native.unit,
-        native.frame,
-        native.orientation,
-    ):
-        raise ValueError("fine and native grids must share unit, frame and orientation")
-    fine_basis, basis = np.asarray(fine.basis), np.asarray(native.basis)
-    factors, start, phase = [], [], []
-    for axis, (fine_n, n, fine_c, c) in enumerate(
-        (
-            (fine.shape[1], native.shape[1], fine.center_x, native.center_x),
-            (fine.shape[0], native.shape[0], fine.center_y, native.center_y),
-        )
-    ):
-        column, fine_column = basis[:, axis], fine_basis[:, axis]
-        q = np.linalg.norm(column) / np.linalg.norm(fine_column)
-        if abs(q - round(q)) > GRID_RATIO_RTOL * q or round(q) < 1:
-            raise ValueError(
-                f"native pixel is not an integer multiple of the fine pixel along "
-                f"axis {'xy'[axis]} (ratio {q})"
-            )
-        q = round(q)
-        if not np.allclose(column, q * fine_column, rtol=GRID_RATIO_RTOL, atol=0):
-            raise ValueError("fine basis must be the native basis divided by integers")
-        # Native index k sits at fine index q (k - c) + c_fine.
-        first = fine_c - q * c
-        nearest = round(first)
-        if abs(first - nearest) < GRID_RATIO_RTOL * max(1.0, abs(first)):
-            first = float(nearest)
-        low = math.floor(first)
-        last = first + q * (n - 1)
-        if low < 0 or last > fine_n - 1 + GRID_RATIO_RTOL:
-            raise ValueError(
-                f"the fine array does not contain every native pixel centre along "
-                f"axis {'xy'[axis]}"
-            )
-        factors.append(q)
-        start.append(low)
-        phase.append(first - low)
-    return Refinement(tuple(factors), tuple(start), tuple(phase))
 
 
 class ChargeResponse(eqx.Module):
@@ -263,7 +187,7 @@ def sample_pixels(
             "silently switch the fitted diffusion off"
         )
     require_band_limit(image)
-    (qx, qy), (nx0, ny0), (dx, dy) = refinement(image.grid, grid)
+    (qx, qy), (nx0, ny0), (dx, dy) = image.grid.relation_to(grid)
     density = image.density("grid")
     data = density.data
     ny_f, nx_f = data.shape[-2:]

@@ -6,9 +6,9 @@ from typing import ClassVar, Literal, NamedTuple, override
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import jax.scipy.linalg as jsl
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
+from hwoutils.lowrank import factor_modes, solve_modes
 from hwoutils.precision import float_dtype
 from hwoutils.provenance import Stamps, build_stamps, check_stamps, merge_stamps
 from jaxtyping import Array
@@ -19,8 +19,10 @@ from optixstuff import (
     RampPlan,
     ZeroPoint,
     align_band,
-    moment_rate,
+    finish_status,
+    offset_mean,
     per_pixel_rate,
+    prepare_rates,
 )
 from optixstuff.status import INFEASIBLE_RATE
 
@@ -175,51 +177,6 @@ class ReadOffsets(eqx.Module):
         )
 
 
-def _weighted_capacitance(readout, diagonal, use):
-    """Return weights and capacitance given unit variances on excluded pixels."""
-    weight = jnp.where(use, 1.0 / diagonal, 0.0)
-    gram = readout.gram(weight)
-    cap = jnp.eye(gram.shape[0], dtype=weight.dtype) + gram
-    return weight, cap
-
-
-def _capacitance_is_singular(cap):
-    """Return whether Cholesky factorization fails at the working precision."""
-    return ~jnp.all(jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap))))
-
-
-def _guarded_cholesky(cap):
-    """Factor the capacitance, or the identity where it rounds to singular.
-
-    A capacitance that rounds to singular is a wall: factoring the identity
-    there keeps values and gradients finite, and the flag lets the caller mark
-    the result infeasible.
-
-    Args:
-        cap: Symmetric positive definite capacitance matrix.
-
-    Returns:
-        ``(chol, singular)``: the lower Cholesky factor and whether the
-        capacitance was replaced by the identity.
-    """
-    singular = _capacitance_is_singular(cap)
-    identity = jnp.eye(cap.shape[0], dtype=cap.dtype)
-    return jnp.linalg.cholesky(jnp.where(singular, identity, cap)), singular
-
-
-def _solve_modes(cap, projected):
-    """Return the fitted modes, their penalty, the log determinant and status."""
-    chol, singular = _guarded_cholesky(cap)
-    modes = jsl.cho_solve((chol, True), projected)
-    return modes, modes @ modes, 2 * jnp.log(jnp.diag(chol)).sum(), singular
-
-
-def _inverse_modes(cap):
-    """Return the inverse on the active modes and the factorization status."""
-    chol, singular = _guarded_cholesky(cap)
-    return jsl.cho_solve((chol, True), jnp.eye(cap.shape[0], dtype=cap.dtype)), singular
-
-
 def _whitening_spectrum(cap):
     """Evaluate the mode correction and retain its spectral factors for the JVP.
 
@@ -262,7 +219,7 @@ class _Retained(NamedTuple):
 
     Attributes:
         readout: Read offsets scaled for the integration average.
-        capacitance: Identity plus the inverse-variance-weighted indicator Gram matrix.
+        gram: Inverse-variance-weighted indicator Gram matrix.
         weight: Retained inverse white variance.
         diagonal: White variance with unit placeholders on excluded pixels.
         residual: Retained data minus the offset-inclusive mean.
@@ -272,7 +229,7 @@ class _Retained(NamedTuple):
     """
 
     readout: ReadOffsets
-    capacitance: Array
+    gram: Array
     weight: Array
     diagonal: Array
     residual: Array
@@ -518,12 +475,10 @@ class OffsetNoiseDetector(AbstractDetector):
         if sampling:
             image = per_pixel_rate(rates, dtype=float_dtype())
         else:
-            image = moment_rate(rates, dtype=float_dtype())
+            image = prepare_rates(rates, dtype=float_dtype()).raw_total
         if image.ndim not in (1, 3):
             raise ValueError("rates must broadcast to (band, ny, nx)")
-        return jnp.broadcast_to(
-            image.reshape((1, 1, 1)) if image.ndim == 1 else image, (1, *self.shape)
-        )
+        return jnp.broadcast_to(align_band(image, 3), (1, *self.shape))
 
     def _noise(self, rate, plan):
         """Scale the white variance and read offsets for the integration average."""
@@ -533,18 +488,6 @@ class OffsetNoiseDetector(AbstractDetector):
         ) / count
         root = jnp.sqrt(count)
         return diagonal, jax.tree.map(lambda rms: rms / root, self.offsets)
-
-    def _electronic(self, rate, offset):
-        """Add an electronic pedestal the way scoring reads it."""
-        if offset is None:
-            return rate
-        offset = align_band(jnp.asarray(offset), rate.ndim)
-        if jnp.broadcast_shapes(offset.shape, rate.shape) != rate.shape:
-            raise ValueError(
-                f"offset of shape {offset.shape} would enlarge the image of "
-                f"shape {rate.shape}; give a scalar, band or image offset"
-            )
-        return rate + offset
 
     @override
     def mean_and_variance(
@@ -570,7 +513,7 @@ class OffsetNoiseDetector(AbstractDetector):
             raise ValueError("sum_bands=True is unsupported for a calibrated band")
         rate = self._rate_image(rates, variance)
         diagonal, readout = self._noise(rate, plan)
-        mean = self._electronic(rate, offset)
+        mean = offset_mean(rate, offset)
         return (
             mean,
             diagonal
@@ -597,7 +540,7 @@ class OffsetNoiseDetector(AbstractDetector):
         """
         rate = self._rate_image(rates, variance, sampling=True)
         diagonal, readout = self._noise(rate, plan)
-        mean = readout._orient(self._electronic(rate, offset)[0])
+        mean = readout._orient(offset_mean(rate, offset)[0])
         # Keep the pixel, row and column streams in their original order.
         pixel_key, row_key, column_key, alt_key = jax.random.split(key, 4)
         rows, columns = mean.shape
@@ -638,21 +581,15 @@ class OffsetNoiseDetector(AbstractDetector):
                 readout.row_rms**2 + readout.column_rms**2 + readout.alternating_rms**2
             )
         )
-        valid = observation.valid[0]
-        word = rates.status | jnp.bitwise_or.reduce(
-            jnp.where(
-                valid, bits[0] | jnp.where(bad, jnp.int32(INFEASIBLE_RATE), 0), 0
-            ),
-            axis=None,
-        )
-        use = valid & (word == 0)
+        law_bits = jnp.where(bad, jnp.int32(INFEASIBLE_RATE), 0)
+        use, word = finish_status(bits[0], law_bits, observation.valid[0], rates.status)
         diag = jnp.where(use, diag, 1.0)
         any_used = jnp.any(use)
         readout = jax.tree.map(lambda rms: jnp.where(any_used, rms, 0.0), readout)
-        w, capacitance = _weighted_capacitance(readout, diag, use)
+        w = jnp.where(use, 1.0 / diag, 0.0)
         return _Retained(
             readout,
-            capacitance,
+            readout.gram(w),
             w,
             diag,
             jnp.where(use, residual, 0.0),
@@ -665,9 +602,15 @@ class OffsetNoiseDetector(AbstractDetector):
     def _joint_score(self, observation, rates, offset):
         """Use the matrix determinant lemma and the Woodbury quadratic form."""
         base = self._retained(observation, rates, offset)
+
+        def fit(gram, projected):
+            lower, log_det, failed = factor_modes(gram)
+            modes = solve_modes(lower, projected)
+            return modes, modes @ modes, log_det, failed
+
         modes, penalty, log_cap, singular = base.readout._on_modes(
-            _solve_modes,
-            base.capacitance,
+            fit,
+            base.gram,
             base.readout.project(base.weight * base.residual),
         )
         # This sum of squares avoids subtraction of two large quadratic forms.
@@ -696,22 +639,28 @@ class OffsetNoiseDetector(AbstractDetector):
         Returns:
             Information operator on rate and offset image tangents. If the
             capacitance rounds to singular, the status word includes
-            ``INFEASIBLE_RATE`` and the operator uses an identity factor as a
-            placeholder.
+            ``INFEASIBLE_RATE`` and the operator returns zero products.
         """
         base = self._retained(observation, rates, offset)
-        inverse, singular = base.readout._on_modes(_inverse_modes, base.capacitance)
+
+        def inverse_modes(gram):
+            lower, _, failed = factor_modes(gram)
+            identity = jnp.eye(gram.shape[0], dtype=gram.dtype)
+            return solve_modes(lower, identity), failed
+
+        inverse, singular = base.readout._on_modes(inverse_modes, base.gram)
+        active = base.active & ~singular
         slope = jnp.where(
-            base.active & (base.rate > 0),
+            active & (base.rate > 0),
             self.variance_slope.astype(base.rate.dtype)
             / observation.plan.n_integrations.astype(base.rate.dtype).reshape(()),
             0.0,
         )
         return _ReadoutInformation(
             readout=base.readout,
-            weight=base.weight,
+            weight=jnp.where(singular, 0.0, base.weight),
             inverse=inverse,
-            active=base.active,
+            active=active,
             slope=slope,
             status=base.status | jnp.where(singular, jnp.int32(INFEASIBLE_RATE), 0),
         )
@@ -738,12 +687,13 @@ class OffsetNoiseDetector(AbstractDetector):
             ``INFEASIBLE_RATE`` there.
         """
         base = self._retained(observation, rates, offset)
-        singular = base.readout._on_modes(_capacitance_is_singular, base.capacitance)
+        singular = base.readout._on_modes(lambda gram: factor_modes(gram)[2], base.gram)
         keep = (base.weight > 0) & ~singular
         # Use unit variances before differentiating reciprocals on the wall.
         # The zero weights then give an identity capacitance for the eigensolve.
         diagonal = jnp.where(keep, base.diagonal, 1.0)
-        _, cap = _weighted_capacitance(base.readout, diagonal, keep)
+        gram = base.readout.gram(jnp.where(keep, 1.0 / diagonal, 0.0))
+        cap = jnp.eye(gram.shape[0], dtype=gram.dtype) + gram
         inv_std = jnp.where(keep, jax.lax.rsqrt(diagonal), 0.0)
         standardized = inv_std * jnp.where(keep, residual, 0.0).reshape(keep.shape)
         modes = base.readout.project(inv_std * standardized)

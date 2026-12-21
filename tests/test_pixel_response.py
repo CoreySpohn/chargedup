@@ -2,6 +2,7 @@
 
 import math
 
+import equinox as eqx
 import ineedvalidation as vv
 import jax.numpy as jnp
 import numpy as np
@@ -12,6 +13,8 @@ from optixstuff import Image, Measure, PixelGrid
 from chargedup import ChargeResponse
 from chargedup import response as response_module
 from chargedup.response import sample_pixels
+
+_collect = eqx.filter_jit(sample_pixels)
 
 AREA_BASIS = (0.031, 0.047)  # native pixel size, arcsec: anisotropic, area not one
 PITCH_UM = (18.0, 15.0)
@@ -66,7 +69,12 @@ def test_t1_absolute_uniform_illumination(q, measure, precision):
     density = np.full(fine.shape, i0, dtype=precision)
     data = density if measure == "density" else density * fine.pixel_area
     kind = Measure.density("grid") if measure == "density" else Measure.integral()
-    out = sample_pixels(_image(fine, data, kind), native, ChargeResponse(2.0), PITCH_UM)
+    out = _collect(
+        _image(fine, data, kind),
+        native,
+        ChargeResponse(2.0),
+        jnp.asarray(PITCH_UM, dtype=precision),
+    )
     assert out.grid == native and out.measure == Measure.integral()
     np.testing.assert_allclose(
         out.data, expected, rtol=0, atol=ulps(16, expected), err_msg="T1"
@@ -76,7 +84,7 @@ def test_t1_absolute_uniform_illumination(q, measure, precision):
     for mutant in (energy, i0):
         assert abs(mutant - expected) > 100 * ulps(16, expected)
     assert expected / energy == pytest.approx(q**2)
-    assert response_module.refinement(fine, native).factor == (q, q)
+    assert fine.relation_to(native).factor_xy == (q, q)
 
 
 # T2 -------------------------------------------------------------------------
@@ -197,11 +205,11 @@ def test_t2_pixel_integral_at_a_discriminating_frequency(q, monkeypatch):
     # Mutant: x and y pitch swapped.
     assert _t2_runs(q, pitch=T2_PITCH[::-1]).max() > 1e-2
     # Mutant: no sampling phase, as if the pixel centres sat on fine samples.
-    real = response_module.refinement
+    real = PixelGrid.relation_to
     monkeypatch.setattr(
-        response_module,
-        "refinement",
-        lambda fine, native: real(fine, native)._replace(phase=(0.0, 0.0)),
+        PixelGrid,
+        "relation_to",
+        lambda fine, native: real(fine, native)._replace(phase_xy=(0.0, 0.0)),
     )
     assert _t2_runs(q).max() > 1e-2
     monkeypatch.undo()
@@ -236,11 +244,11 @@ def _gauss_edge_case(q, margin, zero_margin=False):
         keep = np.zeros(fine.shape, dtype=bool)
         keep[margin * q : -margin * q, margin * q : -margin * q] = True
         data = np.where(keep, data, 0.0)
-    out = sample_pixels(
+    out = _collect(
         _image(fine, data, cutoff=(0.4, 0.4)),
         native,
         ChargeResponse(DIFFUSION_PX),
-        (1.0, 1.0),
+        jnp.ones(2),
     )
     # Closed form: Gaussian * Gaussian is Gaussian, then the unit box.
     big = math.sqrt(SOURCE_SIGMA**2 + DIFFUSION_PX**2)
@@ -305,3 +313,27 @@ def test_t6_edges(q):
     flux, centroid = _flux_and_centroid(zeroed)
     flux0, centroid0 = _flux_and_centroid(truth)
     assert abs(flux / flux0 - 1) > 1e-2 and abs(centroid - centroid0) > 1e-2
+
+
+@vv.regression
+def test_refinement_parity():
+    """Fails if the new grid relation reverses axes or rounds a fractional phase."""
+    native = _native((8, 7), (3.5, 2.5))
+    fine = PixelGrid(
+        (28, 20),
+        10.25,
+        9.0,
+        ((AREA_BASIS[0] / 2, 0.0), (0.0, AREA_BASIS[1] / 3)),
+        "arcsec",
+    )
+    # Test-only copy of the former refinement arithmetic for valid grids.
+    factor = np.rint(
+        np.linalg.norm(native.basis, axis=0) / np.linalg.norm(fine.basis, axis=0)
+    )
+    first = (fine.center_x, fine.center_y) - factor * (native.center_x, native.center_y)
+    start = np.floor(first)
+    assert fine.relation_to(native) == (
+        tuple(factor),
+        tuple(start),
+        tuple(first - start),
+    )

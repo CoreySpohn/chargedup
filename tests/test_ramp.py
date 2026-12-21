@@ -1,6 +1,7 @@
 """Up-the-ramp readout (T8): the slope law against closed forms, an independent
 covariance oracle and Monte Carlo draws."""
 
+import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -156,6 +157,12 @@ CASES = {
 }
 
 
+@eqx.filter_jit
+def _ramp_exposure(detector, key, rates, plan):
+    """Share the same ramp program across signal and read noise levels."""
+    return detector.mean_and_variance(rates, plan), detector.draw(key, rates, plan)
+
+
 @vv.case("detector-ramp", "code-verification")
 @pytest.mark.parametrize("ipc", [False, True])
 @pytest.mark.parametrize("case", list(CASES))
@@ -188,10 +195,8 @@ def test_t8_draws_follow_the_law_and_the_mutants_do_not(precision, case, ipc):
     detector = _detector(pattern, shape=(n, n), read=read, ipc=coupling)
     plan = _plan(pattern)
     rates = _rates(rate, (n, n))
-    mean, var = detector.mean_and_variance(rates, plan)
-    draws = np.asarray(
-        detector.draw(jax.random.key(11), rates, plan), dtype=np.float64
-    )[0]
+    (mean, var), sample = _ramp_exposure(detector, jax.random.key(11), rates, plan)
+    draws = np.asarray(sample, dtype=np.float64)[0]
     inner = (slice(5, -5), slice(5, -5)) if ipc else (slice(None), slice(None))
     patch = draws[inner]
     mean_law, var_law = float(mean[0, 100, 100]), float(var[0, 100, 100])
@@ -271,6 +276,23 @@ def test_t8_bands_integrations_and_dark_current_align(precision):
     m3, v3 = detector.mean_and_variance(_rates(3.0), FramePlan(FRAME_S * 10, 1))
     np.testing.assert_allclose(np.asarray(m3), np.asarray(m2), rtol=ulps(16, 1.0))
     np.testing.assert_allclose(np.asarray(v3), np.asarray(v2), rtol=ulps(16, 1.0))
+    # A source rounding left negative (5e-5 of the peak, inside the floor) is
+    # floored before dark current is added, by the detector and by the readout
+    # on its own: the draw equals that of a zero source, and the pixel still
+    # collects its dark charge. Flooring source plus dark instead draws zero.
+    plan = _plan(pattern)
+    key = jax.random.key(3)
+    negative = Rates((BAND,), "electron", planet=jnp.array([[[1e6, -50.0]]]))
+    zero = Rates((BAND,), "electron", planet=jnp.array([[[1e6, 0.0]]]))
+    lit = _detector(pattern, shape=(1, 2), dark=50.0)
+    noise = dict(dark=50.0, cic=0.0, excess=1.0)
+    for draw in (
+        lambda rates: lit.draw(key, rates, plan),
+        lambda rates: lit.readout.draw_charge(key, rates, plan, **noise),
+    ):
+        drawn = np.asarray(draw(negative))
+        np.testing.assert_array_equal(drawn, np.asarray(draw(zero)))
+        assert drawn[..., 1] != 0.0
 
 
 def test_ramp_refuses_what_it_does_not_model(precision):
@@ -301,6 +323,9 @@ def test_ramp_refuses_what_it_does_not_model(precision):
         )
     aperture = Rates((BAND,), "electron", planet=jnp.ones((1,)), n_pix=1)
     ramp = _detector((3, 1, 0))
+    # Fails if the ramp silently clips a source below the rate floor.
+    with pytest.raises(eqx.EquinoxRuntimeError, match="band rate is negative"):
+        ramp.draw(jax.random.key(0), _rates(-1.0), _plan((3, 1, 0))).block_until_ready()
     assert not ramp.aperture_reducible
     with pytest.raises(ValueError, match="aperture_reducible"):
         ox.exposure_time(

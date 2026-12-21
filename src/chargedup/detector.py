@@ -24,8 +24,9 @@ from optixstuff import (
     ZeroPoint,
     align_band,
     check_electrons,
+    diagonal_slopes,
+    finish_status,
     gain_stamps,
-    is_refined_with_margin,
     moment_rate,
     offset_mean,
     require_concrete_offset,
@@ -268,6 +269,12 @@ class IntegratingDetector(AbstractGaussianDetector):
         plain = self.flat is None and self.ipc is None
         return plain and self.readout.aperture_reducible
 
+    @property
+    @override
+    def rate_footprint(self) -> Array | None:
+        """Declare the forward taps for the inherited inverse support and status."""
+        return None if self.ipc is None else self.ipc.footprint
+
     @override
     def collect(self, image: Image, grid: PixelGrid) -> Image:
         """Integrate the optical field over the pixels of ``grid``.
@@ -405,7 +412,7 @@ class IntegratingDetector(AbstractGaussianDetector):
                 not inside the detector.
         """
         need = self.margin_px()
-        if need and not is_refined_with_margin(image.grid, grid, need):
+        if need and not image.grid.is_refinement_of(grid, margin=need):
             raise ValueError(
                 f"the fine image is not grid.refined(q, margin_px()) with "
                 f"margin_px()={need}: build it on grid.refined(q, margin_px())"
@@ -448,6 +455,7 @@ class IntegratingDetector(AbstractGaussianDetector):
             "electron",
             planet=self._flat(moment_rate(rates)),
             status=rates.status,
+            frame=rates.frame,
         )
 
     def _charge_moments(self, rates: Rates, plan: FramePlan) -> tuple[Array, Array]:
@@ -499,6 +507,12 @@ class IntegratingDetector(AbstractGaussianDetector):
         require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
+        if (
+            self.ipc is not None
+            or self.flat is not None
+            or (offset is not None and jnp.ndim(offset) >= 2)
+        ):
+            rates = self._pixel_rates(rates)
         mean, shot = self._charge_moments(rates, plan)
         if self.ipc is not None:
             mean, shot = self.ipc.couple(mean), self.ipc.couple_variance(shot)
@@ -536,10 +550,7 @@ class IntegratingDetector(AbstractGaussianDetector):
         _, variance, law_bits = self._gaussian_moments(
             observation, prepared, observed, offset
         )
-        status = rates.status | jnp.bitwise_or.reduce(
-            jnp.where(observation.valid, bits | law_bits, 0), axis=None
-        )
-        use = observation.valid & (status == 0)
+        use, status = finish_status(bits, law_bits, observation.valid, rates.status)
         safe = jnp.where(use, variance, 1.0)
 
         # A single all-ones JVP gives the diagonal slopes only before coupling.
@@ -547,9 +558,7 @@ class IntegratingDetector(AbstractGaussianDetector):
             inputs = eqx.tree_at(lambda record: record.planet, prepared, rate)
             return self._charge_moments(inputs, observation.plan)
 
-        _, (mean_rate, shot_rate) = jax.jvp(
-            charge, (prepared.planet,), (jnp.ones_like(prepared.planet),)
-        )
+        _, (mean_rate, shot_rate) = diagonal_slopes(charge, prepared.planet)
         return _IPCInformation(
             self.ipc.kernel,
             mean_rate,
@@ -582,9 +591,11 @@ class IntegratingDetector(AbstractGaussianDetector):
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         key_charge, key_read = jax.random.split(key)
-        charge = self.readout.draw_charge(
-            key_charge, self._photocharge(rates), plan, **self._noise()
-        )
+        # Floor the component sum before the flat changes the relative scale.
+        inputs = self._draw_rates(rates)
+        if self.flat is not None:
+            inputs = eqx.tree_at(lambda r: r.planet, inputs, self._flat(inputs.planet))
+        charge = self.readout.draw_charge(key_charge, inputs, plan, **self._noise())
         coupled = charge if self.ipc is None else self.ipc.couple(charge)
         read = self.readout.draw_read(key_read, plan, coupled, self.read_noise_e_rms)
         return offset_mean(coupled + read, offset)
