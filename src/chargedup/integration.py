@@ -17,22 +17,23 @@ import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import require_float64
-from hwoutils.status import NONFINITE, is_unknown
+from hwoutils.status import (
+    INVALID_SETTING,
+    NO_SLOPE,
+    NONFINITE,
+    as_status,
+    is_unknown,
+)
 from jax import Array
 from jax.typing import ArrayLike
 from optixstuff import FramePlan, Measure, PixelGrid
 from optixstuff import Image as SampledImage
-from optixstuff.light import Image, _as_words
+from optixstuff.light import Image
 from priorities import AbstractLaw, Gaussian, GridNoise, SetLaw
 
 from chargedup.detector import IntegratingDetector as Hardware
 from chargedup.readout import CoaddedReadout, FlaggedPlan, RampReadout
 from chargedup.response import ChargeResponse, sample_pixels
-
-INVALID_SETTING = 1 << 6
-"""A detector setting or a number of frames is impossible. A kind of unknown."""
-NO_SLOPE = 1 << 7
-"""The flags leave no difference between groups of this pixel. A kind of unknown."""
 
 _GUARD_PX = 6
 _STATUS_EXTRA_PX = 4
@@ -43,6 +44,8 @@ class AbstractDetector(eqx.Module):
 
     Attributes:
         grid: The recorded pixels.
+        charge_grid: The pixels whose charge ``gather`` returns. It is ``grid``, with a
+            margin on all sides where neighbors outside it are coupled to a record.
         margin_px: How far charge and coupling reach, in pixels.
         gaussian_reads: Whether ``read_out`` and ``noise`` are the whole law of a read.
             If so, reads that share unknowns belong in one ``priorities.SetLaw``, which
@@ -51,6 +54,7 @@ class AbstractDetector(eqx.Module):
     """
 
     grid: eqx.AbstractVar[PixelGrid]
+    charge_grid: eqx.AbstractVar[PixelGrid]
     margin_px: eqx.AbstractVar[int]
     gaussian_reads: eqx.AbstractClassVar[bool]
 
@@ -72,7 +76,18 @@ class AbstractDetector(eqx.Module):
 
     @abstractmethod
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
-        """Return the variance of one read. Map over exposures for a set of frames."""
+        """Return the independent variances of one read, for the law of a set of reads.
+
+        Map over exposures for a set of frames.
+        """
+
+    @abstractmethod
+    def variance(self, charge: Array, plan: FramePlan) -> Array:
+        """Return the variance of each recorded pixel by itself, coupled or not.
+
+        It is NaN where ``status`` is unknown. Coupled neighbors vary together, so the
+        variance of a sum over them is not the sum of these: use ``pull_back``.
+        """
 
     @abstractmethod
     def status(self, charge: Array, plan: FramePlan) -> Array:
@@ -138,6 +153,9 @@ class AbstractPixelArray(AbstractDetector):
     its neighbors through coupling. The data owner must mark those reads too.
 
     The caller accounts for read_time_s and overlaps_read when scheduling frames.
+
+    The optical axis is at the center of the hardware grid. By default that is the
+    geometric center of the array, (n - 1) / 2 from the first pixel, also for even n.
 
     Attributes:
         hardware: Pixels, their response, and the electronics.
@@ -452,13 +470,18 @@ class IntegratingDetector(AbstractPixelArray):
         ipc = self.hardware.ipc
         if ipc is None:
             return total
-        r = self._reach
-        ny, nx = self.grid.shape
-        if r:
+        if self._reach:
             # A caller may add a shared image to the gathered charge.
             # Even then there is no physical pixel beyond the array.
-            total = total * self._window(jnp.ones((), dtype=total.dtype), r)
-        return ipc.couple(total)[r : r + ny, r : r + nx]
+            inside = self._window(jnp.ones((), dtype=total.dtype), self._reach)
+            total = total * inside
+        return self._recorded(ipc.couple(total))
+
+    def _recorded(self, value):
+        """Cut the recorded pixels out of a map on charge_grid."""
+        r = self._reach
+        ny, nx = self.grid.shape
+        return value[r : r + ny, r : r + nx]
 
     def _mean(self, charge, plan):
         self._check_charge(charge)
@@ -481,10 +504,26 @@ class IntegratingDetector(AbstractPixelArray):
 
     def charge_variance(self, charge: Array, plan: FramePlan) -> Array:
         """Independent variance in electrons squared on charge_grid before IPC."""
+        return self._collected(charge, plan) * self._variance_per_electron(plan)
+
+    def _collected(self, charge, plan):
+        """Electrons that make noise: the dark ones, and light where it is positive."""
         self._check_charge(charge)
         photo = jnp.where(jnp.isfinite(charge) & (charge < 0), 0.0, charge)
-        total = photo + self.dark_charge(plan)
-        return total * self._variance_per_electron(plan)
+        return photo + self.dark_charge(plan)
+
+    @override
+    def variance(self, charge: Array, plan: FramePlan) -> Array:
+        h = self.hardware
+        if h.ipc is None:
+            shot = self.charge_variance(charge, plan)
+        else:
+            excess = self._window(h.excess_noise_factor_sq, self._reach)
+            coupled = h.ipc.couple_variance(excess * self._collected(charge, plan))
+            # The flags of a pixel weight in time all that it records.
+            shot = self._recorded(coupled) * h.readout.variance_per_electron(plan)
+        known = ~is_unknown(self.status(charge, plan))
+        return jnp.where(known, shot + self.read_variance(plan), jnp.nan)
 
     def _variance_per_electron(self, plan):
         """Variance of the record per collected electron, on charge_grid."""
@@ -523,7 +562,7 @@ class IntegratingDetector(AbstractPixelArray):
         Coupled pixels are refused, as in ``noise``.
         """
         shape = self.grid.shape
-        words = jnp.broadcast_to(_as_words(status), shape) | self.status(charge, plan)
+        words = jnp.broadcast_to(as_status(status), shape) | self.status(charge, plan)
         noise = self.noise(charge, plan)
         return SetLaw(
             self.read_out(charge, plan)[None],

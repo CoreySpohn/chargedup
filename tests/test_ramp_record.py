@@ -196,7 +196,8 @@ def test_steady_drift():
 
     A linear change gives the flux halfway between the first and the last read, exactly.
     A jump in the first ramp breaks that. A hit inside a group enters no weight if the
-    group is bad, and enters if it is marked as a jump before the group.
+    group is bad, and enters if it is marked as a jump before the group. A pixel with
+    coupled neighbors has the variance of one that collects their squared shares.
     """
     readout = RampReadout(*PATTERN, 0.4)
     time = np.arange(1.0, FRAMES + 1)
@@ -223,6 +224,12 @@ def test_steady_drift():
     coupled = _detector((1, 2), ipc=InterpixelCapacitance([[0.1, 0, 0.1]]))
     with pytest.raises(ValueError, match="flagged"):
         coupled.charge_variance(jnp.ones((1, 2)), plan)
+    shares = jnp.array([[0.64 * 40 + 0.01 * 90, 0.01 * 40 + 0.64 * 90]])
+    expected = _detector((1, 2)).variance(shares, plan)
+    assert expected[0, 0] / shares[0, 0] != expected[0, 1] / shares[0, 1]
+    np.testing.assert_allclose(
+        coupled.variance(jnp.array([[40.0, 90.0]]), plan), expected, rtol=1e-12
+    )
     old = coupled.hardware
     rates = Rates((Band(500.0, 600.0),), "electron", planet=jnp.ones((1, 1, 2)))
     for refused in (old.mean_and_variance, partial(old.draw, jax.random.key(0))):

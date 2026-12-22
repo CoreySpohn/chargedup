@@ -14,16 +14,21 @@ import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.precision import require_float64
-from hwoutils.status import NONFINITE, is_unknown
+from hwoutils.status import (
+    HEAD_ACCURACY,
+    INFEASIBLE_RATE,
+    INVALID_SETTING,
+    NONFINITE,
+    as_status,
+    is_unknown,
+)
 from jax import Array
 from jax.typing import ArrayLike
-from optixstuff import HEAD_ACCURACY, FramePlan
-from optixstuff.light import _as_words
-from optixstuff.status import INFEASIBLE_RATE
+from optixstuff import FramePlan
 from priorities import AbstractLaw, GridNoise
 
 from chargedup._emccd import count_log_prob, count_logs, count_moments, draw_counts
-from chargedup.integration import INVALID_SETTING, AbstractPixelArray
+from chargedup.integration import AbstractPixelArray
 from chargedup.readout import CoaddedReadout
 
 # Sums over up to 64 electrons, 48 nodes on each panel of the read noise. They reach the
@@ -68,7 +73,7 @@ class CountingLaw(AbstractLaw):
     """
 
     electrons: Array = eqx.field(converter=as_float_leaf)
-    status: Array = eqx.field(converter=_as_words)
+    status: Array = eqx.field(converter=as_status)
     frames: Array = eqx.field(converter=as_float_leaf)
     em_gain: Array = eqx.field(converter=as_float_leaf)
     threshold_e: Array = eqx.field(converter=as_float_leaf)
@@ -144,7 +149,7 @@ class CountingLaw(AbstractLaw):
                 f"data have shape {jnp.shape(data)}, the law {self.electrons.shape}"
             )
         log_hit, log_miss, predicted = self._outcomes()
-        words = jnp.broadcast_to(_as_words(status), self.electrons.shape)
+        words = jnp.broadcast_to(as_status(status), self.electrons.shape)
         recorded = ~is_unknown(words)
         good = recorded & ~is_unknown(predicted)
         broken = jnp.any(recorded & ~jnp.isfinite(data))
@@ -227,7 +232,7 @@ class CountingDetector(AbstractPixelArray):
 
     def _law(self, total, plan, status):
         frames = plan.n_frames.astype(total.dtype)
-        words = jnp.broadcast_to(_as_words(status), total.shape)
+        words = jnp.broadcast_to(as_status(status), total.shape)
         return CountingLaw(
             # No frames hold no charge, and then no counts.
             (total / jnp.where(frames > 0, frames, 1.0))[None],
@@ -260,8 +265,12 @@ class CountingDetector(AbstractPixelArray):
     @override
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
         """Return the variance of the number of frames that count."""
-        variance = self.law(charge, plan, 0).moments()[1][0]
+        variance = self.variance(charge, plan)
         return GridNoise(jnp.zeros_like(variance), variance)
+
+    @override
+    def variance(self, charge: Array, plan: FramePlan) -> Array:
+        return self.law(charge, plan, 0).moments()[1][0]
 
     def _tangent(self, charge, plan):
         """Moments of the counts and their slopes in the charge of the same pixel."""

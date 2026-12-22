@@ -319,5 +319,7 @@ def test_unused_pixel():
     np.testing.assert_array_equal(light[1], light[0])
     assert jnp.all(jnp.isnan(moments[2]))
     assert detector.status(bright, PLAN)[1, 1] == HEAD_ACCURACY
+    unknown = jnp.isnan(detector.variance(bright, PLAN))
+    np.testing.assert_array_equal(unknown, weights == 0)
     slope = jax.grad(lambda q: total(q, weights)[0][1])(bright)
     assert slope[1, 1] == 0 and jnp.all(jnp.isfinite(slope))

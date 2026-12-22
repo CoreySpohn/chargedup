@@ -210,6 +210,7 @@ def test_weighted_moments():
     mean = kernel @ total + np.asarray(d.offset_e).ravel()
     covariance = kernel @ np.diag(1.3 * total) @ kernel.T + 3 * 1.7**2 * np.eye(20)
     _close(d.read_out(charge, plan).ravel(), mean)
+    _close(d.variance(charge, plan).ravel(), np.diag(covariance))
 
     def moments(detector, w):
         light, added, read = detector.pull_back(w, charge, plan)
@@ -279,6 +280,8 @@ def test_window_charge_and_read():
     matrix = full.hardware.ipc.couple(impulses).reshape(56, 56)
     u = (matrix @ w.ravel()).reshape(pattern.shape)
     variance = (u**2 * before).sum() + (w**2 * 3 * (1 + pattern) ** 2).sum()
+    single = (matrix.T**2 @ before.ravel()).reshape(pattern.shape)
+    _close(d.variance(charge.data, plan), (single + 3 * (1 + pattern) ** 2)[crop])
     actual, moments = observe(d, light, weights)
     _close(actual, mean)
     _close(moments, jnp.stack(((mean * weights).sum(), variance)), 128)
