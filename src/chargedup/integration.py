@@ -15,6 +15,7 @@ from typing import ClassVar, override
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import require_float64
 from hwoutils.status import (
@@ -161,6 +162,28 @@ class AbstractDetector(eqx.Module):
         """
 
 
+def _axis(xy):
+    """Return an optical axis as a pair of floats, or None."""
+    if xy is None:
+        return None
+    pair = tuple(map(float, xy))
+    if len(pair) != 2 or not all(map(math.isfinite, pair)):
+        raise ValueError("axis_xy must be a finite column and row")
+    return pair
+
+
+def _basis(rows):
+    """Return a pixel basis as nested tuples of floats, or None."""
+    if rows is None:
+        return None
+    basis = np.asarray(rows, dtype=float)
+    if basis.shape != (2, 2) or not np.isfinite(basis).all():
+        raise ValueError("basis_arcsec must be a finite 2 by 2 matrix")
+    if np.linalg.det(basis) == 0:
+        raise ValueError("basis_arcsec must not be singular")
+    return tuple(map(tuple, basis.tolist()))
+
+
 class AbstractPixelArray(AbstractDetector):
     """The part that every array shares: which pixels, and how they collect light.
 
@@ -175,14 +198,23 @@ class AbstractPixelArray(AbstractDetector):
 
     The caller accounts for read_time_s and overlaps_read when scheduling frames.
 
-    The optical axis is at the center of the hardware grid. By default that is the
-    geometric center of the array, (n - 1) / 2 from the first pixel, also for even n.
+    The optical axis, where a focal-plane mask and a star on it appear, is at
+    ``axis_xy``. By default that is the geometric center of the array, (n - 1) / 2
+    from the first pixel, also for even n. The pixels are square, of
+    ``hardware.pixel_scale_arcsec``, unless ``basis_arcsec`` says otherwise.
 
     Attributes:
         hardware: Pixels, their response, and the electronics.
         oversample: Light samples per pixel side.
         origin_yx: First pixel of the window in the array.
         shape: Shape of the window, or None for the whole array.
+        axis_xy: Optical axis as (column, row) from the first pixel of the array, not
+            of the window, from zero. None is the middle of the array. This is where
+            the array is, and a ``Pose`` is a move from there.
+        basis_arcsec: Steps on the sky of one pixel, ``((a, b), (c, d))`` in arcsec,
+            which maps steps in (column, row) to (x, y), so it holds unequal and
+            oblique sides. None is the square of ``hardware.pixel_scale_arcsec``.
+            That scale stays the nominal one for code that needs one number.
     """
 
     hardware: Hardware
@@ -198,6 +230,12 @@ class AbstractPixelArray(AbstractDetector):
         static=True,
         kw_only=True,
         converter=lambda shape: None if shape is None else tuple(map(index, shape)),
+    )
+    axis_xy: tuple[float, float] | None = eqx.field(
+        default=None, static=True, kw_only=True, converter=_axis
+    )
+    basis_arcsec: tuple[tuple[float, float], tuple[float, float]] | None = eqx.field(
+        default=None, static=True, kw_only=True, converter=_basis
     )
 
     def __check_init__(self):
@@ -229,6 +267,10 @@ class AbstractPixelArray(AbstractDetector):
     def grid(self) -> PixelGrid:
         """Recorded pixels in the physical array's coordinate system."""
         grid = self.hardware.grid
+        if self.basis_arcsec is not None:
+            grid = replace(grid, basis=self.basis_arcsec)
+        if self.axis_xy is not None:
+            grid = replace(grid, center_x=self.axis_xy[0], center_y=self.axis_xy[1])
         if self.shape is None:
             return grid
         row, col = self.origin_yx
@@ -313,7 +355,7 @@ class AbstractPixelArray(AbstractDetector):
                 Measure.density("grid"),
                 "electron",
                 "band_limited",
-                cutoff_cycles_per_sample=(cutoff_per_sample,) * 2,
+                cutoff_cycles_per_sample=cutoff_per_sample,
             )
             return sample_pixels(samples, grid, response, pitch).data
 
@@ -354,7 +396,9 @@ class AbstractPixelArray(AbstractDetector):
         if light.data.ndim > len(light.axes) + 2:
             return jax.vmap(self.gather)(light)
         q = self.oversample
-        cutoff = light.cutoff * light.grid.basis[0][0]
+        # A step along one pixel axis has the length of that column of the basis.
+        sides = np.linalg.norm(light.grid.basis, axis=0)
+        cutoff = tuple(float(light.cutoff * side) for side in sides)
         values = jnp.where(jnp.isfinite(light.data), light.data, 0.0)
         charge = self._integrate(values, light.axes, cutoff)
         leading = (1,) * len(light.axes)
@@ -411,7 +455,7 @@ class AbstractPixelArray(AbstractDetector):
         shape = jax.ShapeDtypeStruct((2, *self.cells().shape), charge_rows.dtype)
 
         def integrate(x):
-            return self._integrate(x, ("moment",), math.nextafter(0.5, 0.0))
+            return self._integrate(x, ("moment",), (math.nextafter(0.5, 0.0),) * 2)
 
         (light,) = jax.linear_transpose(integrate, shape)(charge_rows)
         return light

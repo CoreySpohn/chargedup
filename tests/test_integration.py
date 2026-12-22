@@ -466,3 +466,41 @@ def test_a_read_that_is_drawn():
         assert np.max(np.abs(miss) / width) < 5 / 20_000**0.5
         excess = np.cov(drawn.T) - wanted
         assert np.max(np.abs(excess) / np.outer(width, width)) < 5 * 0.01
+
+
+@vv.case("detector-pixel-scale", "code-verification")
+def test_oblique_pixels_and_a_moved_axis():
+    """Fails if a side is taken for both, an area is a square or the axis stays.
+
+    A Gaussian on the sky, two pixels wide, has its mean where the inverse of
+    the basis puts it, and its light in the area of the parallelogram. The
+    pixel box and the taper do not move a mean. The array ends six widths from
+    the Gaussian, so less than 1e-8 of the light is outside.
+    """
+    basis, axis = ((0.125, 0.0), (-0.02, 0.15)), (11.3, 9.6)
+    plain = _detector((24, 24), flat=None, response=None, oversample=3)
+    detector = replace(plain, axis_xy=axis, basis_arcsec=basis)
+    assert detector.grid.basis == basis and plain.grid.basis == ((PIXEL, 0), (0, PIXEL))
+    cells = detector.cells()
+    x, y = cells.coordinates()
+    at, width = np.array([0.02, -0.03]), 0.21
+    data = jnp.exp(-((x - at[0]) ** 2 + (y - at[1]) ** 2) / (2 * width**2))
+    # The cutoff only has to be below half a cycle per sample to be taken.
+    out = detector.gather(Image(data, 0, cells, (), "density", 2.0)).data
+    total = float(jnp.sum(out))
+    np.testing.assert_allclose(total, 2 * np.pi * width**2, rtol=1e-7)
+    rows, columns = np.indices(out.shape)
+    centre = [float(jnp.sum(out * columns)), float(jnp.sum(out * rows))]
+    expected = np.linalg.solve(basis, at) + axis
+    np.testing.assert_allclose(np.array(centre) / total, expected, rtol=0, atol=1e-6)
+
+
+def test_an_axis_or_basis_that_is_not_one_is_refused():
+    """Fails if a wrong shape or a singular basis is accepted."""
+    detector = _detector((4, 5), flat=None)
+    with pytest.raises(ValueError, match="column and row"):
+        replace(detector, axis_xy=(1.0,))
+    with pytest.raises(ValueError, match="2 by 2"):
+        replace(detector, basis_arcsec=((0.1, 0.0),))
+    with pytest.raises(ValueError, match="singular"):
+        replace(detector, basis_arcsec=((0.1, 0.0), (0.2, 0.0)))
