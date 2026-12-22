@@ -136,7 +136,7 @@ class IntegratingDetector(AbstractGaussianDetector):
     The mean is ``K * charge`` and the variance ``K**2 * (F2 * charge) + read``,
     the exact marginal variance. Neighbouring pixels are correlated, which the
     draws carry (``K diag(v) K^T``) and the scores, which use the marginal
-    variance, omit. Aperture rates cannot carry a per-pixel flat, the weights
+    variance, omit. Aperture rates cannot carry diffusion, a flat, the weights
     ``K^T w`` or a ramp law, so ``aperture_reducible`` is False for a detector
     with any of them and both the calculator and direct aperture moments refuse it.
 
@@ -269,10 +269,10 @@ class IntegratingDetector(AbstractGaussianDetector):
     def aperture_reducible(self) -> bool:  # ty: ignore[invalid-method-override]
         """Whether aperture-summed rates describe this detector.
 
-        A per-pixel flat and the coupling weights ``K^T w`` cannot be carried by
+        Diffusion, a flat and the coupling weights ``K^T w`` cannot be carried by
         an aperture sum, and a readout with its own law is not the co-added one.
         """
-        plain = self.flat is None and self.ipc is None
+        plain = self.response is None and self.flat is None and self.ipc is None
         return plain and self.readout.aperture_reducible
 
     @property

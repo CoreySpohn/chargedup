@@ -86,6 +86,33 @@ class ChargeResponse(eqx.Module):
                     "diffusion_sigma_um exceeds max_sigma_um, which sizes the margin"
                 )
 
+    def _sigma(self):
+        return eqx.error_if(
+            self.diffusion_sigma_um,
+            self.diffusion_sigma_um > self.max_sigma_um,
+            "diffusion_sigma_um exceeds max_sigma_um: the margin is too small "
+            "for this width",
+        )
+
+    def displacements(self, pixel_pitch_um: tuple[float, float]) -> tuple[Array, Array]:
+        """Gaussian quadrature for optics that integrate displaced pixel boxes.
+
+        Args:
+            pixel_pitch_um: Physical pitch along the detector x and y axes.
+
+        Returns:
+            Offsets in pixels, shape (100, 2), and unit-sum weights. Ten
+            Gauss-Hermite nodes per axis integrate moments through degree 19.
+            The optical read supplies the box integral at each displacement.
+        """
+        sigma = self._sigma()
+        nodes, weights = np.polynomial.hermite_e.hermegauss(10)
+        xy = np.stack(np.meshgrid(nodes, nodes), axis=-1).reshape(-1, 2)
+        weights = np.outer(weights, weights).ravel()
+        return sigma * like(xy / np.asarray(pixel_pitch_um), sigma), like(
+            weights / weights.sum(), sigma
+        )
+
     def multiplier(
         self,
         freq_x: Array,
@@ -103,12 +130,7 @@ class ChargeResponse(eqx.Module):
         Returns:
             The multiplier on the ``(len(freq_y), len(freq_x))`` frequency grid.
         """
-        sigma = eqx.error_if(
-            self.diffusion_sigma_um,
-            self.diffusion_sigma_um > self.max_sigma_um,
-            "diffusion_sigma_um exceeds max_sigma_um: the margin is too small "
-            "for this width",
-        )
+        sigma = self._sigma()
         fx = jnp.asarray(freq_x, dtype=sigma.dtype)
         fy = jnp.asarray(freq_y, dtype=sigma.dtype)
         sx, sy = (sigma / pitch for pitch in pixel_pitch_um)

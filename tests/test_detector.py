@@ -13,6 +13,7 @@ from hwoutils.testing import ulps
 from optixstuff import FramePlan, Rates
 
 from chargedup import (
+    ChargeResponse,
     CoaddedReadout,
     IntegratingDetector,
     InterpixelCapacitance,
@@ -197,7 +198,7 @@ def test_t4_exposure_time_inverse_with_read_noise(precision):
     )
 
 
-@pytest.mark.parametrize("what", ["flat", "ipc", "ramp"])
+@pytest.mark.parametrize("what", ["flat", "ipc", "ramp", "diffusion"])
 def test_aperture_rates_refused_for_pixel_laws(what, precision):
     """The calculator and direct moments require an aperture-reducible detector.
 
@@ -207,7 +208,17 @@ def test_aperture_rates_refused_for_pixel_laws(what, precision):
         what: Which detector effect is installed.
         precision: Active floating-point dtype.
     """
-    if what == "flat":
+    if what == "diffusion":
+        response = ChargeResponse(4.0)
+        pitch = (10.0, 20.0)
+        # The characteristic function of a Gaussian at a quarter cycle/pixel.
+        # The first omitted moment at order 20 contributes less than 1e-12.
+        offsets, weights = response.displacements(pitch)
+        actual = weights @ jnp.cos(offsets * (jnp.pi / 2))
+        expected = np.exp(-0.5 * (np.pi / 2 * np.array([0.4, 0.2])) ** 2)
+        np.testing.assert_allclose(actual, expected, rtol=1e-12)
+        kwargs = dict(response=response, pixel_pitch_um=pitch)
+    elif what == "flat":
         kwargs = dict(flat=jnp.ones((1, 1), dtype=precision))
     elif what == "ipc":
         kwargs = dict(ipc=InterpixelCapacitance([[0.0, 0.0, 0.1]]))
