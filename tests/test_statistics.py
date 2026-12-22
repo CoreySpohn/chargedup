@@ -210,7 +210,6 @@ def test_t5_flat_acts_on_the_right_axis_before_coupling(precision):
 
 
 @vv.case("detector-gradient", "code-verification")
-@pytest.mark.float64_only(reason="finite-difference gradient check")
 def test_t7_gradients_reach_the_coupling_flat_and_gain(precision):
     """T7: the mean and the variance differentiate through the coupling, flat and gain.
 

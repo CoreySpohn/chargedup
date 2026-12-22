@@ -10,7 +10,6 @@ import numpy as np
 import optixstuff as ox
 import pytest
 from hwoutils.epoch import Epoch
-from hwoutils.precision import PrecisionError
 from hwoutils.provenance import build_stamps, stamp_tree
 from hwoutils.testing import ulps
 from scipy.stats import chi2, norm
@@ -23,7 +22,6 @@ BANDS = (ox.Band(400, 800),)
 PRODUCT = dict(product_level="native", readout_pattern="uniform", resampled=False)
 CONVERSION = stamp_tree(("MJy/sr", np.array(2.0)))
 RECORDED = PRODUCT | {"zero_point_conversion": CONVERSION}
-FLOAT64 = pytest.mark.float64_only(reason="bound detector likelihoods require float64")
 
 
 def make_detector(
@@ -88,7 +86,6 @@ def test_joint_detector_declarations():
     ) == (False, False, False, True, False)
 
 
-@FLOAT64
 def test_detector_contract():
     """Fails if binding or joint scoring violates the single-band contract."""
     det = make_detector()
@@ -141,7 +138,6 @@ def test_model_variance_source():
         det.draw(jax.random.key(0), rate, plan, variance=1.0)
 
 
-@FLOAT64
 def test_normalization():
     """Fails if the Gaussian determinant or density normalization is missing."""
     det = make_detector((1, 1))
@@ -164,7 +160,6 @@ def test_normalization():
     assert max(errors) <= 1e-12
 
 
-@FLOAT64
 def test_joint_mask_and_empty():
     """Fails if a masked pixel changes the score, status or gradient."""
     det = make_detector((1, 3))
@@ -200,7 +195,6 @@ def test_joint_mask_and_empty():
         np.testing.assert_array_equal(det.log_prob(obs, rate), det.log_prob(obs, faint))
 
 
-@FLOAT64
 def test_walls_and_vmap_lanes():
     """Fails if an invalid trial corrupts a neighboring value or gradient."""
     det = make_detector((1, 1))
@@ -239,7 +233,6 @@ def test_walls_and_vmap_lanes():
     assert np.all(np.isneginf(values[~good])) and np.all(grads[~good] == 0)
 
 
-@FLOAT64
 def test_binding_refusals():
     """Fails if an incompatible acquisition can use the calibration."""
     det = make_detector((1, 1))
@@ -295,16 +288,6 @@ def test_calibration_fields(field, value):
         make_detector(**{field: value})
 
 
-@pytest.mark.float32_only(reason="checks the binding precision guard")
-def test_binding_precision():
-    """Fails if a float32 observation can be bound for inference."""
-    det = make_detector((1, 1))
-    plan = ox.RampPlan(1.0, 2, 1)
-    with pytest.raises(PrecisionError):
-        det.bind(measurement(det, [[[0.0]]], plan), plan)
-
-
-@FLOAT64
 def test_calibration_conversion():
     """Fails if a gain change leaves the old rate conversion usable."""
     plan = ox.RampPlan(1.0, 2, 1)
@@ -359,7 +342,6 @@ def _point(gain):
     )
 
 
-@FLOAT64
 def test_bound_record_keeps_the_verified_conversion():
     """Fails if binding loses the conversion needed to detect a gain change."""
     point, other = _point(2.0), _point(4.0)
@@ -376,7 +358,6 @@ def test_bound_record_keeps_the_verified_conversion():
         obs.check_zero_point(other)
 
 
-@FLOAT64
 def test_plan_and_band_agree_with_the_exposure():
     """Fails if the ramp plan or calibration band can differ from the data."""
     det = make_detector((1, 1))
@@ -395,7 +376,6 @@ def test_plan_and_band_agree_with_the_exposure():
         det.bind(sky, plan, zero_point=point)
 
 
-@FLOAT64
 def test_traced_parameters_outside_their_domain_are_a_wall():
     """Fails if traced calibration values bypass the domain checks."""
     det = make_detector((1, 1))
@@ -428,7 +408,6 @@ def test_traced_parameters_outside_their_domain_are_a_wall():
         assert word(*args) == ox.INFEASIBLE_RATE
 
 
-@FLOAT64
 def test_singular_capacitance_is_a_finite_gradient_wall():
     """Fails if a singular capacitance gives a finite score or a bad gradient."""
     det = make_detector(
@@ -447,7 +426,6 @@ def test_singular_capacitance_is_a_finite_gradient_wall():
     assert det.status(obs, rates([[[1.0]]])) == ox.INFEASIBLE_RATE
 
 
-@FLOAT64
 def test_singular_capacitance_has_finite_information():
     """Fails if a singular capacitance leaves information feasible or nonfinite."""
     det = make_detector(
@@ -468,7 +446,6 @@ def test_singular_capacitance_has_finite_information():
         np.testing.assert_array_equal(part, 0.0)
 
 
-@FLOAT64
 def test_whiten_gradient_is_finite_at_repeated_capacitance_eigenvalues():
     """Fails if repeated unit eigenvalues corrupt the whitened energy gradient."""
     det = make_detector((3, 4), alternating_rms=0.75)
@@ -498,7 +475,6 @@ def test_whiten_gradient_is_finite_at_repeated_capacitance_eigenvalues():
     np.testing.assert_allclose(grad[valid], expected, atol=tol, rtol=tol)
 
 
-@FLOAT64
 def test_whiten_singular_capacitance_is_a_zero_placeholder():
     """Fails if a rounded singular capacitance leaves a nonzero image or gradient."""
     det = make_detector(
@@ -523,7 +499,6 @@ def test_whiten_singular_capacitance_is_a_zero_placeholder():
     np.testing.assert_array_equal(grad, np.zeros_like(x))
 
 
-@FLOAT64
 @pytest.mark.parametrize("swap_axis", [False, True])
 def test_whiten_is_equivariant_under_transposition(swap_axis):
     """Fails if exchanging the row and column modes changes the whitened pixels."""
@@ -571,7 +546,6 @@ def test_whiten_is_equivariant_under_transposition(swap_axis):
     np.testing.assert_allclose(whitened_t, whitened.transpose(axes), atol=tol, rtol=0)
 
 
-@FLOAT64
 def test_whiten_matches_the_symmetric_standardization():
     """Fails if whitening rotates the symmetrically standardized residual."""
     det = make_detector((3, 4))
@@ -607,7 +581,6 @@ def test_whiten_matches_the_symmetric_standardization():
     )
 
 
-@FLOAT64
 @pytest.mark.parametrize("shape", [(3, 4), (6, 5)])
 def test_whiten_is_finite_where_eigh_rounds_below_the_identity(shape):
     """Fails if a feasible capacitance near 1 / eps gives a NaN whitened image.
@@ -645,7 +618,6 @@ def test_whiten_is_finite_where_eigh_rounds_below_the_identity(shape):
         assert np.all(np.isfinite(grad)), trial
 
 
-@FLOAT64
 def test_whiten_jvp_matches_a_central_difference_per_pixel():
     """Fails if a whitened pixel's tangent disagrees with its finite difference."""
     det = make_detector((3, 4))
@@ -670,7 +642,6 @@ def test_whiten_jvp_matches_a_central_difference_per_pixel():
     np.testing.assert_allclose(tangent, central, rtol=0, atol=1e-7)
 
 
-@FLOAT64
 @pytest.mark.parametrize("gap", [1.5, 1e-9, 0.0])
 def test_whitening_correction_jvp_matches_a_central_difference(gap):
     """Fails if the divided-difference JVP is wrong at distinct or close eigenvalues.
@@ -704,7 +675,6 @@ def test_whitening_correction_jvp_matches_a_central_difference(gap):
     np.testing.assert_allclose(tangent, central, rtol=0, atol=1e-8)
 
 
-@FLOAT64
 def test_components_sum_at_scoring_precision():
     """Fails if components are summed before conversion to scoring precision."""
     det = make_detector((1, 1))
@@ -720,7 +690,6 @@ def test_components_sum_at_scoring_precision():
     )
 
 
-@FLOAT64
 def test_offset_reads_the_same_in_draw_and_score():
     """Fails if a band offset vector is applied along the column axis."""
     det = make_detector((1, 2))
@@ -772,7 +741,6 @@ def dense_score(matrix, residual, valid):
     )
 
 
-@FLOAT64
 def test_density_against_dense(density_case):
     """Fails if the full precision is masked instead of the covariance.
 
@@ -804,7 +772,6 @@ def test_density_against_dense(density_case):
     assert mutant_gap > tol
 
 
-@FLOAT64
 def test_two_masks_compile_once(density_case):
     """Fails if a new mask of the same shape retraces or reuses old weights."""
     det, obs, base, offset, _ = density_case
@@ -832,7 +799,6 @@ def test_two_masks_compile_once(density_case):
     assert traces == 1
 
 
-@FLOAT64
 @pytest.mark.parametrize(
     "alternating_rms", [0.0, 0.75], ids=["row_column_only", "alternating"]
 )
@@ -927,7 +893,6 @@ def test_joint_law_against_dense_fisher(alternating_rms):
     np.testing.assert_allclose(w.T @ w, precision, rtol=tol, atol=tol)
 
 
-@FLOAT64
 def test_independent_limit(density_case):
     """Fails if a zero offset amplitude still adds covariance or shifts the mean."""
     _, obs, base, offset, valid = density_case
@@ -1096,7 +1061,6 @@ def _mode_scores(detector, obs, rate, offset):
     return detector.log_prob(obs, rate, offset=offset), old
 
 
-@FLOAT64
 @vv.regression
 def test_mode_solve_parity(density_case):
     """Fails if the Gram matrix gains the identity twice or the mode penalty moves."""

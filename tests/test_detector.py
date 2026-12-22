@@ -246,7 +246,6 @@ def test_aperture_rates_refused_for_pixel_laws(what, precision):
         )
 
 
-@pytest.mark.float64_only(reason="Gaussian information requires float64")
 @vv.case("detector-gradient", "code-verification")
 def test_information_matches_dense_jacobian(precision):
     """Fails if IPC drops a neighbor, squares the wrong taps or misses an adjoint.
