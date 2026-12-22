@@ -14,7 +14,7 @@ from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff import Band, FramePlan, Rates
 from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, Image
-from priorities import INVALID_VARIANCE, Gaussian, SetLaw
+from priorities import INVALID_VARIANCE, Gaussian, GridNoise, SetLaw
 from scipy.special import sici
 
 from chargedup import ChargeResponse, InterpixelCapacitance
@@ -434,3 +434,35 @@ def test_count_derivatives():
         assert jnp.all(derivative[:, :-1] != 0)
         _close(derivative[:, -1], jnp.array([1 / point[3], 0.0]))
         _close(derivative, jac(point), 128)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_a_read_that_is_drawn():
+    """Fails if a drawn read has another mean, scatter or coupling than its noise.
+
+    Coupled pixels, a gain that is noisy and, once, a noise of the read's own. 20000
+    reads give a variance to 1 percent, and an entry of the covariance of two pixels to
+    0.7 percent of their variances. Five of those are allowed.
+    """
+    ipc = InterpixelCapacitance([[0.0, 0.02, 0.0], [0.03, 0, 0.03], [0.0, 0.02, 0.0]])
+    detector, plan = _detector((3, 3), ipc=ipc, offset_e=4.0), FramePlan(10.0, 2)
+    charge = jnp.linspace(5.0, 60.0, 9).reshape(3, 3)
+    keys = jax.random.split(jax.random.key(0), 20_000)
+    shot = np.diag(detector.charge_variance(charge, plan).ravel())
+    late = np.diag(detector.read_variance(plan).ravel())
+    couple = np.asarray(jax.vmap(ipc.couple)(jnp.eye(9).reshape(9, 3, 3)))
+    couple = couple.reshape(9, 9)
+    own = GridNoise(jnp.full((1, 3, 3), 7.0), jnp.full((1, 3, 3), 2.0), ipc.kernel)
+    for noise, wanted in (
+        (None, couple.T @ shot @ couple + late),
+        (own, 7 * couple.T @ couple + 2 * np.eye(9)),
+    ):
+        reads = jax.vmap(
+            lambda key, noise=noise: detector.draw(key, charge, plan, noise)
+        )
+        drawn = np.asarray(reads(keys)).reshape(-1, 9)
+        width = np.sqrt(np.diag(wanted))
+        miss = drawn.mean(0) - np.asarray(detector.read_out(charge, plan)).ravel()
+        assert np.max(np.abs(miss) / width) < 5 / 20_000**0.5
+        excess = np.cov(drawn.T) - wanted
+        assert np.max(np.abs(excess) / np.outer(width, width)) < 5 * 0.01

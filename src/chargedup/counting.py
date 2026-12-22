@@ -254,6 +254,19 @@ class CountingDetector(AbstractPixelArray):
         return self._law(charge + self.dark_charge(plan), plan, status)
 
     @override
+    def draw(
+        self,
+        key: Array,
+        charge: Array,
+        plan: FramePlan,
+        noise: GridNoise | None = None,
+    ) -> Array:
+        """Draw the counts from their law, which leaves no room for another noise."""
+        if noise is not None:
+            raise ValueError("a counting detector draws from its own law only")
+        return self.law(charge, plan, 0).sample(key)[0]
+
+    @override
     def status(self, charge: Array, plan: FramePlan) -> Array:
         return self.law(charge, plan, 0)._outcomes()[2][0]
 

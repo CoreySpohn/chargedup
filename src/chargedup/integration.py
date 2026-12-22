@@ -114,6 +114,27 @@ class AbstractDetector(eqx.Module):
         """
 
     @abstractmethod
+    def draw(
+        self,
+        key: Array,
+        charge: Array,
+        plan: FramePlan,
+        noise: GridNoise | None = None,
+    ) -> Array:
+        """Read a mean charge once, for a simulation.
+
+        Args:
+            key: PRNG key.
+            charge: All the charge of the read, on the grid of ``gather``.
+            plan: Schedule of the read.
+            noise: The noise of this read if it is not the detector's own, with an axis
+                of length one for the exposure. It is then drawn as normal.
+
+        Returns:
+            Recorded pixels on grid. A pixel whose ``status`` is unknown holds NaN.
+        """
+
+    @abstractmethod
     def dark_charge(self, plan: FramePlan) -> Array:
         """Return electrons per pixel that are not light, on the grid of gather."""
 
@@ -573,6 +594,35 @@ class IntegratingDetector(AbstractPixelArray):
             Gaussian((), jnp.zeros(0), jnp.zeros((0, 0))),
             ((),),
         )
+
+    @override
+    def draw(
+        self,
+        key: Array,
+        charge: Array,
+        plan: FramePlan,
+        noise: GridNoise | None = None,
+    ) -> Array:
+        """Let the electrons arrive one by one, couple the pixels and read them.
+
+        The scatter of the arrivals is scaled to the variance that an electron has in
+        the record, which holds the excess noise and the weights of a ramp.
+        """
+        mean = self.read_out(charge, plan)
+        if noise is not None:
+            nothing = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+            slopes = jnp.zeros((1, *mean.shape, 0))
+            words = self.status(charge, plan)[None]
+            law = SetLaw(mean[None], words, noise, None, slopes, nothing, ((),))
+            return law.sample(key)[0]
+        first, second = jax.random.split(key)
+        electrons = self._collected(charge, plan)
+        excess = jax.random.poisson(first, electrons) - electrons
+        excess = excess * jnp.sqrt(self._variance_per_electron(plan))
+        late = jnp.sqrt(self.read_variance(plan)) * jax.random.normal(
+            second, mean.shape
+        )
+        return mean + self._record(excess) + late
 
     @override
     def read_terms(self, charge: Array, plan: FramePlan) -> Array:
