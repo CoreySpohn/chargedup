@@ -31,9 +31,7 @@ SOURCES = (
 )  # (row, column, peak)
 SOURCE_SIGMA = 1.5  # native pixels: band-limited far below the fine Nyquist
 CUTOFF = (0.4, 0.4)  # cycles per fine sample, above every retained frequency
-EDGE_ATOL = (
-    1e-5  # of the peak: measured 3e-9 (float64) and 3e-7 (float32); mutants lose 1e-2
-)
+EDGE_ATOL = 1e-5  # of the peak: measured 3e-9 in float64; mutants lose 1e-2
 Q = 2
 
 
@@ -263,7 +261,7 @@ def test_gradient_through_the_diffusion_width_under_jit(precision):
 
     The width is a traced leaf under ``jit`` and ``grad``; the margin comes from
     the declared bound, so the grid shape is static. The gradient of a weighted
-    sum of the crop is nonzero and, in float64, agrees with a central difference
+    sum of the crop is nonzero and agrees with a central difference
     (tolerance 1e-5 relative, the error of the step 1e-6 on a smooth function).
 
     Fails if the margin reads the traced width (a concretization error), or the
@@ -285,8 +283,7 @@ def test_gradient_through_the_diffusion_width_under_jit(precision):
     sigma = jnp.asarray(1.25 * SIGMA_UM, dtype=precision)
     slope = jax.jit(jax.grad(value))(sigma)
     assert float(jnp.abs(slope)) > 1e-3
-    if precision == jnp.float64:
-        check_grads(value, (sigma,), order=1, modes=("rev",), rtol=1e-5, atol=1e-8)
+    check_grads(value, (sigma,), order=1, modes=("rev",), rtol=1e-5, atol=1e-8)
     # A width above the declared bound raises instead of reading a thin margin.
     with pytest.raises(Exception, match="exceeds max_sigma_um"):
         jax.jit(value)(jnp.asarray(SIGMA_UM * 2.0, dtype=precision)).block_until_ready()

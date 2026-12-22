@@ -9,7 +9,6 @@ import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
 import pytest
-from hwoutils import PrecisionError
 from hwoutils.epoch import Epoch
 from hwoutils.provenance import StampMismatchError, build_stamps
 from optixstuff import testing
@@ -23,7 +22,6 @@ from chargedup import (
 )
 
 DETECTORS = (IntegratingDetector, OffsetNoiseDetector, EMCCDDetector)
-FLOAT64 = pytest.mark.float64_only(reason="bound detector likelihoods require float64")
 
 
 def test_documented_detectors():
@@ -78,7 +76,6 @@ def _case(cls):
     return detector, obs, rates, plan
 
 
-@FLOAT64
 @vv.case("detector-readout", "code-verification")
 @pytest.mark.parametrize("cls", DETECTORS)
 def test_residual_matches_scoring_law(cls):
@@ -95,7 +92,6 @@ def test_residual_matches_scoring_law(cls):
     )
 
 
-@FLOAT64
 @vv.regression
 def test_independent_mask_matches_zeroed_rates_bitwise():
     """Fails if masked light affects the uncoupled integrating detector."""
@@ -104,15 +100,6 @@ def test_independent_mask_matches_zeroed_rates_bitwise():
     )
 
 
-@pytest.mark.float32_only(reason="EMCCD has a binary64 accuracy contract")
-def test_count_precision():
-    """Fails if the threshold probability silently runs in single precision."""
-    detector = EMCCDDetector(pixel_scale_arcsec=0.01, shape=(2, 3))
-    with pytest.raises(PrecisionError, match="EMCCD"):
-        detector.count_log_probabilities(0.5)
-
-
-@FLOAT64
 def test_obsolete_count_binding():
     """Fails if a persisted count or stack from the interim class can be scored."""
     detector, obs, rates, _ = _case(EMCCDDetector)
@@ -158,7 +145,6 @@ def _ipc_trial(detector, obs, image, supported):
     )
 
 
-@FLOAT64
 @vv.case("detector-ipc", "code-verification")
 def test_hidden_neighbour():
     """Fails if a displaced input is hidden, reversed or used outside its reach.
@@ -203,7 +189,6 @@ def test_hidden_neighbour():
     assert _ipc_trial(detector, obs, image, covered)[1][1] == ox.INFEASIBLE_RATE
 
 
-@FLOAT64
 @vv.case("detector-gradient", "code-verification")
 def test_zero_tap_derivative():
     """Fails if a fitted zero tap masks the input needed by its derivative.
@@ -258,7 +243,6 @@ def _count_experiment(detector, obs, rates, key):
     )
 
 
-@FLOAT64
 @vv.case("detector-readout", "code-verification")
 def test_threshold_counts():
     """Fails if the empty register counts or a complementary draw is reversed.
@@ -289,7 +273,6 @@ def _count_status(detector, obs, rates):
     return detector.score(obs, rates), detector.mean_and_variance(rates, obs.plan)
 
 
-@FLOAT64
 @vv.case("detector-readout", "code-verification")
 def test_threshold_domain():
     """Fails if impossible counts and an uncertified probability share a status.

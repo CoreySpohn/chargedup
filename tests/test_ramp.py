@@ -243,7 +243,7 @@ def test_t8_draws_follow_the_law_and_the_mutants_do_not(precision, case, ipc):
 
 @vv.case("detector-ramp", "code-verification")
 def test_high_count_ramp_draw_moments():
-    """Fails if float32 rejection sampling suppresses bright ramp shot noise.
+    """Fails if rejection sampling suppresses bright ramp shot noise.
 
     Two single-frame groups isolate one Poisson increment. Test both moments
     within five standard errors, using the same kurtosis estimate as T8c.

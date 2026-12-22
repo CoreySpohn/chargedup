@@ -60,7 +60,7 @@ def test_t1_absolute_uniform_illumination(q, measure, precision):
     path (wrong by the area, 1.4e-3), or the inverse FFT assumes an even width
     for the 21-column fine grid. Expected value from primitives, I0 times
     the product of the two basis lengths. Tolerance: floating-point, 16 ulps (the
-    FFT pair of a one-bin spectrum), measured below 6 in both lanes.
+    FFT pair of a one-bin spectrum), measured below 6 in float64.
     """
     native = _native((8, 7), (3.5, 2.5))
     fine = _fine(native, q)
@@ -182,7 +182,6 @@ def _t2_runs(q, response=None, pitch=T2_PITCH):
     return np.asarray(worst) / amplitude
 
 
-@pytest.mark.float64_only(reason="1e-12 of the fringe amplitude needs binary64")
 @vv.case("detector-pixel-scale", "code-verification")
 @pytest.mark.parametrize("q", [2, 3])
 def test_t2_pixel_integral_at_a_discriminating_frequency(q, monkeypatch):
@@ -274,7 +273,6 @@ def _flux_and_centroid(values):
     return total, (values.sum(axis=0) * columns).sum() / total
 
 
-@pytest.mark.float64_only(reason="the edge tolerances are below float32 resolution")
 @vv.case("detector-pixel-scale", "code-verification")
 @pytest.mark.parametrize("q", [2, 3])
 def test_t6_edges(q):
