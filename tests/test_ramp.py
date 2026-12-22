@@ -95,6 +95,8 @@ def test_t8_slope_law_equals_the_group_covariance_oracle(precision, pattern, n_i
     shot, read_term, effective = _oracle(pattern)
     detector = _detector(pattern, read=read)
     mean, var = detector.mean_and_variance(_rates(rate), _plan(pattern, n_int))
+    span = _plan(pattern, n_int).live_time_s * detector.effective_time_fraction
+    np.testing.assert_allclose(mean / span, rate, rtol=ulps(64, 1.0), atol=0)
     expected_var = n_int * effective**2 * (rate * shot + read**2 * read_term)
     np.testing.assert_allclose(
         np.asarray(mean), n_int * rate * effective, rtol=ulps(64, 1.0), atol=0

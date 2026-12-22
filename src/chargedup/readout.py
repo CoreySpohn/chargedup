@@ -41,6 +41,11 @@ class AbstractReadout(eqx.Module):
     aperture_reducible: ClassVar[bool] = False
 
     @property
+    def effective_time_fraction(self) -> float:
+        """Fraction of each integration represented by the output electrons."""
+        return 1.0
+
+    @property
     @abc.abstractmethod
     def label(self) -> str:
         """Static name of the readout configuration, stamped beside the gain."""
@@ -264,6 +269,12 @@ class RampReadout(AbstractReadout):
     def effective_frames(self) -> int:
         """Effective integration time of one ramp in detector frames."""
         return (self.n_groups - 1) * (self.n_frames_per_group + self.n_drops)
+
+    @property
+    @override
+    def effective_time_fraction(self) -> float:
+        """Span between the first and last group centres in units of one ramp."""
+        return self.effective_frames / self.frames_per_ramp
 
     @property
     @override

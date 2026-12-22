@@ -260,6 +260,12 @@ class IntegratingDetector(AbstractGaussianDetector):
 
     @property
     @override
+    def effective_time_fraction(self) -> float:
+        """Fraction of live time represented by integrated charge."""
+        return self.readout.effective_time_fraction
+
+    @property
+    @override
     def aperture_reducible(self) -> bool:  # ty: ignore[invalid-method-override]
         """Whether aperture-summed rates describe this detector.
 
