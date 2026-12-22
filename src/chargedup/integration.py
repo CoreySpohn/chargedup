@@ -267,6 +267,31 @@ class AbstractPixelArray(AbstractDetector):
         patch = value if value.ndim == 0 else value[rows, cols]
         return jnp.where(inside, patch, 0.0)
 
+    def charge_weights(self, weights: Array, first: ArrayLike) -> Array:
+        """Turn weights on recorded pixels into weights on the charge that feeds them.
+
+        Args:
+            weights: Weights on a patch of charge_grid, shape (h, w). Keep a rim of
+                margin_px without weight, or the patch cuts off what leaks in.
+            first: Row and column of its first pixel on charge_grid, integers.
+
+        Returns:
+            Weights on the charge of the same pixels, zero where the array has none.
+        """
+        ipc = self.hardware.ipc
+        if ipc is not None:
+            weights = jax.linear_transpose(ipc.couple, weights)(weights)[0]
+        rows, columns = (
+            jnp.arange(size) + start + origin - self._reach
+            for size, start, origin in zip(
+                weights.shape, first, self.origin_yx, strict=True
+            )
+        )
+        ny, nx = self.hardware.shape
+        inside = ((rows >= 0) & (rows < ny))[:, None]
+        inside = inside & (columns >= 0) & (columns < nx)
+        return jnp.where(inside, weights, 0.0)
+
     @property
     def margin_px(self) -> int:
         """Five diffusion widths rounded up, plus the coupling kernel radius."""
