@@ -266,7 +266,7 @@ class RowCoadd(eqx.Module):
         self.variance = jnp.where(valid, v, 0)
         bad = (~jnp.isfinite(diag)) | (diag <= 0)
         safe = jnp.where(bad, 1, diag)
-        self._scale = jnp.where(valid, jax.lax.rsqrt(safe), 0)
+        self._scale = jnp.where(valid, 1 / jnp.sqrt(safe), 0)
         self._basis = jnp.moveaxis(self.weights * self._scale, 0, -1)
         gram = s2 * (self._basis.mT @ self._basis)
         _, log_cap, singular = jax.vmap(factor_modes)(gram)
@@ -884,7 +884,7 @@ class OffsetNoiseDetector(AbstractDetector):
         diagonal = jnp.where(keep, base.diagonal, 1.0)
         gram = base.readout.gram(jnp.where(keep, 1.0 / diagonal, 0.0))
         cap = jnp.eye(gram.shape[0], dtype=gram.dtype) + gram
-        inv_std = jnp.where(keep, jax.lax.rsqrt(diagonal), 0.0)
+        inv_std = jnp.where(keep, 1 / jnp.sqrt(diagonal), 0.0)
         standardized = inv_std * jnp.where(keep, residual, 0.0).reshape(keep.shape)
         modes = base.readout.project(inv_std * standardized)
         correction = base.readout._on_modes(

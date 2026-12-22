@@ -570,7 +570,7 @@ class IntegratingDetector(AbstractGaussianDetector):
             mean_rate,
             shot_rate,
             active & (status == 0),
-            jnp.where(use, jax.lax.rsqrt(safe), 0.0),
+            jnp.where(use, 1 / jnp.sqrt(safe), 0.0),
             jnp.where(use, 1.0 / (jnp.sqrt(2.0) * safe), 0.0),
             status=status,
         )
