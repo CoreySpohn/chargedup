@@ -322,6 +322,65 @@ def binomial_log_mass(count, frames, log_p, log_q):
     return saddle + prefactor
 
 
+def count_log_prob(count, frames, log_p, log_q):
+    """Log probability of counts, minus infinity off the lattice of 0 to frames.
+
+    Args:
+        count: Number of hit frames, any real value.
+        frames: Whole number of frames.
+        log_p: Log hit probability per frame.
+        log_q: Log miss probability per frame.
+    """
+    whole = jnp.rint(count)
+    support = (count == whole) & (whole >= 0) & (whole <= frames)
+    count = jnp.where(support, whole, 0.0)
+    misses = frames - count
+    # C(N, k) = 1 / [r B(r, N-r+1)], r=min(k,N-k), for the cases where a
+    # probability is too small for the saddle-point form, which needs
+    # both frame probabilities as numbers.
+    r = jnp.minimum(count, misses)
+    safe_r = jnp.where(r > 0, r, 1.0)
+    log_choose = jnp.where(
+        frames < 4096,
+        jsp.gammaln(frames + 1) - jsp.gammaln(count + 1) - jsp.gammaln(misses + 1),
+        -jnp.log(safe_r) - jsp.betaln(safe_r, jnp.maximum(count, misses) + 1),
+    )
+    log_choose = jnp.where(r == 0, 0.0, jnp.where(r == 1, jnp.log(frames), log_choose))
+    direct = (
+        log_choose
+        + count * jnp.where(count > 0, log_p, 0.0)
+        + misses * jnp.where(misses > 0, log_q, 0.0)
+    )
+    # Away from the end counts the saddle-point mass has no cancellation.
+    # Either probability near the underflow threshold keeps the direct sum,
+    # which has none to lose there.
+    interior = (r >= 2) & (log_p > -690.0) & (log_q > -690.0)
+    saddle = binomial_log_mass(
+        jnp.where(interior, count, 2.0),
+        jnp.where(interior, frames, 4.0),
+        jnp.where(interior, log_p, -1.0),
+        jnp.where(interior, log_q, -1.0),
+    )
+    return jnp.where(support, jnp.where(interior, saddle, direct), -jnp.inf)
+
+
+def count_moments(frames, log_p, log_q):
+    """Mean and variance of the number of hit frames."""
+    # exp(log_p) alone loses the right derivative at the empty-register
+    # atom. The miss log resolves small hit probabilities down to zero.
+    p = jnp.where(log_p < log_q, -jnp.expm1(log_q), jnp.exp(log_p))
+    return frames * p, frames * p * jnp.exp(log_q)
+
+
+def draw_counts(key, frames, log_p, log_q):
+    """Draw the number of hit frames in every pixel, in the shape of log_p."""
+    # Sample the rarer outcome to retain misses even when exp(log_p)
+    # rounds to unity.
+    rare_p = jnp.exp(jnp.minimum(log_q, log_p))
+    rare = jax.random.binomial(key, frames, rare_p, dtype=float_dtype())
+    return jnp.where(log_q < log_p, frames - rare, rare)
+
+
 @final
 class EMCCDDetector(AbstractFrameDetector):
     """Count frames whose amplified charge plus read noise exceeds a threshold.
@@ -524,43 +583,10 @@ class EMCCDDetector(AbstractFrameDetector):
         lam, _, frames = self._frame_input(rates, observation.plan)
         log_p, log_q, failed = self.count_log_probabilities(lam)
         count = jnp.rint(observed - offset)
-        support = (observed == count + offset) & (count >= 0) & (count <= frames)
-        count = jnp.where(support, count, 0.0)
-        misses = frames - count
-        # C(N, k) = 1 / [r B(r, N-r+1)], r=min(k,N-k), for the cases where a
-        # probability is too small for the saddle-point form, which needs
-        # both frame probabilities as numbers.
-        r = jnp.minimum(count, misses)
-        safe_r = jnp.where(r > 0, r, 1.0)
-        log_choose = jnp.where(
-            frames < 4096,
-            jsp.gammaln(frames + 1) - jsp.gammaln(count + 1) - jsp.gammaln(misses + 1),
-            -jnp.log(safe_r) - jsp.betaln(safe_r, jnp.maximum(count, misses) + 1),
-        )
-        log_choose = jnp.where(
-            r == 0, 0.0, jnp.where(r == 1, jnp.log(frames), log_choose)
-        )
-        direct = (
-            log_choose
-            + count * jnp.where(count > 0, log_p, 0.0)
-            + misses * jnp.where(misses > 0, log_q, 0.0)
-        )
-        # Away from the end counts the saddle-point mass has no cancellation.
-        # Either probability near the underflow threshold keeps the direct sum,
-        # which has none to lose there.
-        interior = (r >= 2) & (log_p > -690.0) & (log_q > -690.0)
-        safe_count = jnp.where(interior, count, 2.0)
-        safe_frames = jnp.where(interior, frames, 4.0)
-        saddle = binomial_log_mass(
-            safe_count,
-            safe_frames,
-            jnp.where(interior, log_p, -1.0),
-            jnp.where(interior, log_q, -1.0),
-        )
-        value = jnp.where(interior, saddle, direct)
-        return jnp.where(support, value, -jnp.inf), jnp.where(
-            failed, jnp.int32(HEAD_ACCURACY), jnp.int32(0)
-        )
+        # Compare with the pedestal added: subtracting it may round.
+        count = jnp.where(observed == count + offset, count, -1.0)
+        value = count_log_prob(count, frames, log_p, log_q)
+        return value, jnp.where(failed, jnp.int32(HEAD_ACCURACY), jnp.int32(0))
 
     def mean_and_variance(
         self, rates, plan, *, offset=None, variance=None, sum_bands=False
@@ -582,13 +608,11 @@ class EMCCDDetector(AbstractFrameDetector):
             raise ValueError("variance is supplied by this detector's model")
         lam, _, frames = self._frame_input(rates, plan, offset=offset)
         log_p, log_q, failed = self.count_log_probabilities(lam)
-        # exp(log_p) alone loses the right derivative at the empty-register
-        # atom. The miss log resolves small hit probabilities down to zero.
-        p = jnp.where(log_p < log_q, -jnp.expm1(log_q), jnp.exp(log_p))
+        mean, variance = count_moments(frames, log_p, log_q)
         # Where scoring sets HEAD_ACCURACY the probabilities are unresolved, so
         # the moments are undefined rather than an ordinary-looking number.
-        mean = offset_mean(jnp.where(failed, jnp.nan, frames * p), offset)
-        variance = jnp.where(failed, jnp.nan, frames * p * jnp.exp(log_q))
+        mean = offset_mean(jnp.where(failed, jnp.nan, mean), offset)
+        variance = jnp.where(failed, jnp.nan, variance)
         variance = jnp.broadcast_to(align_band(variance, mean.ndim), mean.shape)
         if sum_bands:
             return mean.sum(axis=0), variance.sum(axis=0)
@@ -612,13 +636,14 @@ class EMCCDDetector(AbstractFrameDetector):
             raise ValueError("variance is supplied by this detector's model")
         lam, _, frames = self._frame_input(rates, plan, sampling=True, offset=offset)
         log_p, log_q, failed = self.count_log_probabilities(lam)
-        # Sample the rarer outcome to retain misses even when exp(log_p)
-        # rounds to unity. Unresolved probabilities draw NaN, as the moments
-        # are NaN there and scoring reports HEAD_ACCURACY.
-        misses = log_q < log_p
-        rare_p = jnp.where(failed, 0.5, jnp.exp(jnp.minimum(log_q, log_p)))
-        rare = jax.random.binomial(key, frames, rare_p, dtype=float_dtype())
-        count = jnp.where(misses, frames - rare, rare)
+        # Unresolved probabilities draw NaN, as the moments are NaN there and
+        # scoring reports HEAD_ACCURACY.
+        count = draw_counts(
+            key,
+            frames,
+            jnp.where(failed, jnp.log(0.5), log_p),
+            jnp.where(failed, jnp.log(0.5), log_q),
+        )
         return offset_mean(jnp.where(failed, jnp.nan, count), offset)
 
     def simulate_frames(self, key, lam):
