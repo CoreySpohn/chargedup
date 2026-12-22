@@ -296,18 +296,24 @@ class AbstractPixelArray(AbstractDetector):
         """Read a scalar or hardware map, assigning zero off the array."""
         if self.grid.shape == self.hardware.shape:
             return jnp.broadcast_to(value, self.hardware.shape)
-        y, x = self.origin_yx
-        ny, nx = self.grid.shape
-        rows = jnp.arange(y - margin, y + ny + margin)[:, None]
-        cols = jnp.arange(x - margin, x + nx + margin)
-        inside = (
-            (rows >= 0)
-            & (rows < self.hardware.shape[0])
-            & (cols >= 0)
-            & (cols < self.hardware.shape[1])
-        )
+        rows, cols, inside = self._pixels(margin)
         patch = value if value.ndim == 0 else value[rows, cols]
         return jnp.where(inside, patch, 0.0)
+
+    def _pixels(self, margin):
+        """Rows and columns of the window in the array, and which are on it."""
+        (y, x), (ny, nx) = self.origin_yx, self.grid.shape
+        rows = jnp.arange(y - margin, y + ny + margin)[:, None]
+        cols = jnp.arange(x - margin, x + nx + margin)
+        height, width = self.hardware.shape
+        inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
+        return rows, cols, inside
+
+    def _on_array(self, charge):
+        """Set charge beyond the array to zero, whatever a caller has put there."""
+        if not self._reach:
+            return charge
+        return jnp.where(self._pixels(self._reach)[2], charge, 0.0)
 
     @property
     def margin_px(self) -> int:
@@ -535,12 +541,7 @@ class IntegratingDetector(AbstractPixelArray):
         ipc = self.hardware.ipc
         if ipc is None:
             return total
-        if self._reach:
-            # A caller may add a shared image to the gathered charge.
-            # Even then there is no physical pixel beyond the array.
-            inside = self._window(jnp.ones((), dtype=total.dtype), self._reach)
-            total = total * inside
-        return self._recorded(ipc.couple(total))
+        return self._recorded(ipc.couple(self._on_array(total)))
 
     def _recorded(self, value):
         """Cut the recorded pixels out of a map on charge_grid."""
@@ -575,7 +576,7 @@ class IntegratingDetector(AbstractPixelArray):
         """Electrons that make noise: the dark ones, and light where it is positive."""
         self._check_charge(charge)
         photo = jnp.where(jnp.isfinite(charge) & (charge < 0), 0.0, charge)
-        return photo + self.dark_charge(plan)
+        return self._on_array(photo) + self.dark_charge(plan)
 
     @override
     def variance(self, charge: Array, plan: FramePlan) -> Array:
@@ -607,32 +608,32 @@ class IntegratingDetector(AbstractPixelArray):
         variance makes the Gaussian score invalid. In a faint dark hole,
         hold the noise at the last accepted fit while scoring trial means.
         Refresh it after accepting a step. Supply the entire charge_grid
-        even for a window. With coupling the independent variances live
-        on different grids and GridNoise cannot represent the covariance.
-        Use charge_variance and read_variance for the independent terms.
+        even for a window. With coupling, ``before`` is the variance of the
+        charge on charge_grid, ``after`` that of the read on grid, and the
+        kernel joins them, which gives the covariance of neighbors. A flagged
+        ramp of coupled pixels has no such form and is refused.
         """
         before = self.charge_variance(charge, plan)
-        if self.hardware.ipc is not None:
-            raise ValueError("coupled charge requires a full covariance likelihood")
         known = ~is_unknown(self.status(charge, plan))
-        return GridNoise(
-            jnp.where(known, before, jnp.nan),
-            jnp.where(known, self.read_variance(plan), jnp.nan),
-        )
+        read = jnp.where(known, self.read_variance(plan), jnp.nan)
+        ipc = self.hardware.ipc
+        if ipc is None:
+            return GridNoise(jnp.where(known, before, jnp.nan), read)
+        # On charge_grid, a charge is unknown by itself. The kernel carries it to whom
+        # it reaches.
+        known = jnp.isfinite(before) & (self._settings_status() == 0)
+        return GridNoise(jnp.where(known, before, jnp.nan), read, ipc.kernel)
 
     @override
     def law(self, charge: Array, plan: FramePlan, status: ArrayLike) -> SetLaw:
-        """Return the Gaussian law of one read that shares nothing with another.
-
-        Coupled pixels are refused, as in ``noise``.
-        """
+        """Return the Gaussian law of one read, with the coupling of its pixels."""
         shape = self.grid.shape
         words = jnp.broadcast_to(as_status(status), shape) | self.status(charge, plan)
         noise = self.noise(charge, plan)
         return SetLaw(
             self.read_out(charge, plan)[None],
             words[None],
-            GridNoise(noise.before[None], noise.after[None]),
+            GridNoise(noise.before[None], noise.after[None], noise.kernel),
             None,
             jnp.zeros((1, *shape, 0)),
             Gaussian((), jnp.zeros(0), jnp.zeros((0, 0))),
