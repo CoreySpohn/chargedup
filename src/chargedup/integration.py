@@ -682,7 +682,9 @@ class IntegratingDetector(AbstractPixelArray):
         mean = self.read_out(charge, plan)
         first, second = jax.random.split(key)
         electrons = self._collected(charge, plan)
-        excess = jax.random.poisson(first, electrons) - electrons
+        # The default accepts draws in 32 bits: 32 percent too much scatter at 1e9.
+        arrived = jax.random.poisson(first, electrons, method="approximate")
+        excess = arrived - electrons
         excess = excess * jnp.sqrt(self._variance_per_electron(plan))
         late = jnp.sqrt(self.read_variance(plan)) * jax.random.normal(
             second, mean.shape

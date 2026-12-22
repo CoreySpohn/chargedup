@@ -519,6 +519,30 @@ def test_a_read_that_is_drawn():
         assert np.max(np.abs(excess) / np.outer(width, width)) < 5 * 0.01
 
 
+@vv.case("detector-readout", "code-verification")
+def test_a_bright_pixel_scatters_as_its_light():
+    """Fails if a draw loses the scatter of many electrons.
+
+    Light alone: its variance is its mean. 40000 reads of 9 pixels give the scatter to
+    0.12 percent. A sampler that accepts its draws in 32 bits is off by 2 percent at a
+    million electrons, 11 percent at 1e7 and 32 percent at 1e9.
+    """
+    plain = dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0, qe=1.0)
+    hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=(3, 3), **plain)
+    detector, plan = IntegratingDetector(hardware), FramePlan(10.0, 1)
+    keys = jax.random.split(jax.random.key(3), 40_000)
+
+    @jax.jit
+    def reads(light):
+        return jax.vmap(lambda key: detector.draw(key, light, plan))(keys)
+
+    for electrons in (1e2, 1e6, 1e7, 1e9):
+        light = jnp.full((3, 3), electrons)
+        miss = (np.asarray(reads(light)) - electrons) / electrons**0.5
+        assert abs(miss.std() - 1) < 5 * 0.0012, electrons
+        assert abs(miss.mean()) < 5 / 360_000**0.5, electrons
+
+
 @vv.case("detector-pixel-scale", "code-verification")
 def test_oblique_pixels_and_a_moved_axis():
     """Fails if a side is taken for both, an area is a square or the axis stays.
