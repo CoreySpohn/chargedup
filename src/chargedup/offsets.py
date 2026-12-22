@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils import linalg
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.lowrank import factor_modes, solve_modes
 from hwoutils.precision import float_dtype
@@ -185,7 +186,7 @@ def _whitening_spectrum(cap):
     smaller value, even a negative one, when the capacitance is large, so the
     eigenvalues are clamped at 1.
     """
-    values, vectors = jnp.linalg.eigh(cap)
+    values, vectors = linalg.eigh(cap)
     values = jnp.maximum(values, 1.0)
     roots = jnp.sqrt(values)
     factors = 1.0 / (values + roots)
