@@ -1,5 +1,7 @@
 """Fitted ramps against single electrons and a dense least-squares fit."""
 
+from functools import partial
+
 import equinox as eqx
 import ineedvalidation as vv
 import jax
@@ -7,15 +9,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.test_util import check_grads
-from optixstuff import FramePlan
+from optixstuff import Band, FramePlan, Rates
 from optixstuff.light import Image
-from priorities import Gaussian, SetLaw
 from priorities.testing import KS_SCALE, check_law, check_shifts
 from scipy.stats import norm
 
 from chargedup import IntegratingDetector as Hardware
 from chargedup import InterpixelCapacitance, RampReadout
-from chargedup.integration import IntegratingDetector
+from chargedup.integration import INVALID_SETTING, NO_SLOPE, IntegratingDetector
 from chargedup.readout import FlaggedPlan
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires float64")
@@ -27,14 +28,14 @@ FRAMES = 14
 RAMPS = 2
 
 
-def _detector(shape, *, pattern=PATTERN, shot_to_read=0.0, read=8.0, **effects):
-    readout = RampReadout(*pattern, shot_to_read)
+def _detector(shape, *, pattern=PATTERN, ratio=0.0, read=8.0, **effects):
+    readout = RampReadout(*pattern, ratio)
     settings = dict(read_noise_e_rms=read, readout=readout) | effects
     hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=shape, **settings)
     return IntegratingDetector(hardware)
 
 
-def _dense(pattern, rate, read, shot_to_read, bad=None, jump=None):
+def _dense(pattern, rate, read, ratio, bad=None, jump=None):
     """One slope over all ramps by generalized least squares, from the reads up.
 
     The covariance of the reads is that of a running sum of Poisson electrons plus the
@@ -64,9 +65,7 @@ def _dense(pattern, rate, read, shot_to_read, bad=None, jump=None):
         return rows @ frames_only @ rows.T
 
     design = np.stack(columns, 1)[use]
-    white = np.linalg.inv(
-        np.linalg.cholesky(covariance(shot_to_read, 1.0)[use][:, use])
-    )
+    white = np.linalg.inv(np.linalg.cholesky(covariance(ratio, 1.0)[use][:, use]))
     slope = np.linalg.pinv(white @ design)[0] @ white
     reported = (groups - 1) * step * ramps * slope
     matrix = covariance(rate, read**2)[use][:, use]
@@ -141,9 +140,9 @@ def test_single_electrons():
 
 
 @vv.case("detector-ramp", "code-verification")
-@pytest.mark.parametrize("shot_to_read", [0.0, 0.7])
+@pytest.mark.parametrize("ratio", [0.0, 0.7])
 @pytest.mark.parametrize("pattern", [(5, 2, 1), (6, 1, 0), (3, 4, 2)])
-def test_generalized_least_squares(pattern, shot_to_read):
+def test_generalized_least_squares(pattern, ratio):
     """Fails if a weight or a variance leaves the dense fit of the reads.
 
     Six pixels hold no flag, a jump, a saturated end, both, two jumps in one ramp and
@@ -156,7 +155,7 @@ def test_generalized_least_squares(pattern, shot_to_read):
     jump[0, 1, 0, 1] = jump[1, 2, 0, 3] = True
     jump[0, [1, 2], 0, 4] = True
     bad[1, 2:, 0, 2] = bad[0, 2:, 0, 3] = bad[0, :, 0, 5] = True
-    detector = _detector((1, 6), pattern=pattern, shot_to_read=shot_to_read, read=3.0)
+    detector = _detector((1, 6), pattern=pattern, ratio=ratio, read=3.0)
     readout = detector.hardware.readout
     frames = readout.frames_per_ramp
     flagged = FlaggedPlan(frames * FRAME_S, bad, jump)
@@ -173,7 +172,7 @@ def test_generalized_least_squares(pattern, shot_to_read):
     best = []
     for i in range(6):
         flags = bad[:, :, 0, i], jump[:, :, 0, i]
-        row, variance = _dense(pattern, rate, 3.0, shot_to_read, *flags)
+        row, variance = _dense(pattern, rate, 3.0, ratio, *flags)
         best.append(_dense(pattern, rate, 3.0, 0.7, *flags)[1])
         np.testing.assert_allclose(noise.variance[0, i], variance, rtol=1e-10)
         reads = np.cumsum(np.full_like(trend, rate), axis=1).ravel()
@@ -196,7 +195,8 @@ def test_steady_drift():
     """Fails if the weights are uneven in time without flags, or stay even with them.
 
     A linear change gives the flux halfway between the first and the last read, exactly.
-    A jump in the first ramp breaks that. A pixel without a difference has no slope.
+    A jump in the first ramp breaks that. A hit inside a group enters no weight if the
+    group is bad, and enters if it is marked as a jump before the group.
     """
     readout = RampReadout(*PATTERN, 0.4)
     time = np.arange(1.0, FRAMES + 1)
@@ -209,16 +209,25 @@ def test_steady_drift():
 
     bad, jump = np.zeros((2, RAMPS, 5, 1, 2), bool)
     jump[0, 1, 0, 0] = True
-    bad[:, 1:, 0, 1] = True
+    bad[0, 2, 0, 1] = True
     plan = FlaggedPlan(FRAMES * FRAME_S, bad, jump)
     shares = readout.interval_weights(plan)[0] * drift
     assert abs(shares.sum((0, 1))[0, 0] / (middle * FRAMES * RAMPS) - 1) > 1e-3
-    assert jnp.isnan(_detector((1, 2)).noise(jnp.ones((1, 2)), plan).variance[0, 1])
+    # The groups average frames 0 and 1, 3 and 4, 6 and 7. A hit after frame 6 is read
+    # in half of the third group, and first enters with the increment of frame 7.
+    assert readout.interval_weights(plan)[0, 0, 7, 0, 1] == 0
+    late = FlaggedPlan(FRAMES * FRAME_S, np.zeros_like(bad), bad)
+    assert readout.interval_weights(late)[0, 0, 7, 0, 1] > 0.1
     with pytest.raises(ValueError, match="flags"):
         _detector((2, 2)).read_out(jnp.ones((2, 2)), plan)
     coupled = _detector((1, 2), ipc=InterpixelCapacitance([[0.1, 0, 0.1]]))
     with pytest.raises(ValueError, match="flagged"):
         coupled.charge_variance(jnp.ones((1, 2)), plan)
+    old = coupled.hardware
+    rates = Rates((Band(500.0, 600.0),), "electron", planet=jnp.ones((1, 1, 2)))
+    for refused in (old.mean_and_variance, partial(old.draw, jax.random.key(0))):
+        with pytest.raises(ValueError, match="flags"):
+            refused(rates, plan)
     with pytest.raises(ValueError, match="flags"):
         FlaggedPlan(1.0, bad.astype(int), jump)
 
@@ -247,17 +256,7 @@ def test_law_and_derivatives():
             _detector((2, 3)),
             (dark, read, offset),
         )
-        charge = 10 * level * pattern
-        noise = detector.noise(charge, plan)
-        return SetLaw(
-            detector.read_out(charge, plan)[None],
-            jnp.zeros((1, 2, 3), jnp.int32),
-            jax.tree.map(lambda x: x[None], noise),
-            None,
-            jnp.zeros((1, 2, 3, 0)),
-            Gaussian((), jnp.zeros(0), jnp.zeros((0, 0))),
-            ((),),
-        )
+        return detector.law(10 * level * pattern, plan, 0)
 
     points = jnp.array([[1.0, 0.5, 2.0, 0.3], [2.0, 0.1, 3.0, -1.0]])
     built = law(points[0])
@@ -272,3 +271,51 @@ def test_law_and_derivatives():
     slopes = eqx.filter_jit(jax.vmap(jax.grad(score)))(points)
     assert jnp.all(slopes != 0)
     np.testing.assert_allclose(slopes[0], jax.grad(score)(points[0]), rtol=1e-11)
+
+
+@vv.case("detector-ramp", "code-verification")
+def test_pixels_that_cannot_be_read():
+    """Fails if a pixel without a slope looks measured, or spoils a sum without it.
+
+    Two pixels collect 40 electrons in a ramp of four single reads with a read noise
+    of one electron. The first pixel reports the span of three frames, 30 electrons,
+    with a variance from the dense fit. The second has only its first group.
+    """
+    bad = np.zeros((1, 4, 1, 2), bool)
+    bad[0, 1:, 0, 1] = True
+    plan = FlaggedPlan(4 * FRAME_S, bad, np.zeros_like(bad))
+    detector = _detector((1, 2), pattern=(4, 1, 0), read=1.0, flat=[[1.0, 1.0]])
+    charge = jnp.full((1, 2), 40.0)
+    density = jnp.full(detector.cells().shape, 40.0 / PIXEL**2)
+
+    def total(weights):
+        rows = detector.pull_back(weights, charge, plan)
+        terms = density, detector.dark_charge(plan), detector.read_terms(charge, plan)
+        return sum((a * b).sum((1, 2)) for a, b in zip(rows, terms, strict=True))
+
+    weights = jnp.array([[[1.0, 0.0]], [[1.0, 1e-9]]])
+    alone, both = eqx.filter_jit(jax.vmap(total))(weights)
+    variance = _dense((4, 1, 0), 10.0, 1.0, 0.0)[1]
+    np.testing.assert_allclose(alone, [30.0, variance], rtol=1e-12)
+    assert jnp.all(jnp.isnan(both))
+    np.testing.assert_array_equal(detector.status(charge, plan), [[0, NO_SLOPE]])
+    assert jnp.isnan(detector.read_out(charge, plan)[0, 1])
+
+    law = detector.law(charge, plan, 0)
+    data = jnp.array([[[30.0, 30.0]]])
+    assert law.given(data, 0).log_prob == -jnp.inf
+    assert law.given(data, 0).status == NO_SLOPE
+    score = law.given(data, jnp.array([0, 1]))
+    np.testing.assert_allclose(score.log_prob, norm.logpdf(0, 0, variance**0.5))
+
+    # A trial of a fit gets past the constructor, and its square would hide the sign.
+    for where, value in (
+        (lambda d: d.hardware.read_noise_e_rms, -1.0),
+        (lambda d: d.hardware.read_noise_e_rms, jnp.nan),
+        (lambda d: d.hardware.dark_current_e_per_pixel_s, -0.1),
+        (lambda d: d.hardware.excess_noise_factor_sq, 2.0),
+        (lambda d: d.hardware.flat, [[1.0, 0.0]]),
+    ):
+        trial = eqx.tree_at(where, detector, jnp.asarray(value))
+        score = trial.law(charge, FramePlan(4 * FRAME_S, 1), 0).given(data, 0)
+        assert score.log_prob == -jnp.inf and score.status & INVALID_SETTING

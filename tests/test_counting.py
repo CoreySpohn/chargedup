@@ -17,6 +17,7 @@ from scipy.stats import binom
 from chargedup import ChargeResponse, InterpixelCapacitance, RampReadout
 from chargedup import IntegratingDetector as Hardware
 from chargedup.counting import CountingDetector, CountingLaw
+from chargedup.integration import INVALID_SETTING
 from chargedup.readout import FlaggedPlan
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires float64")
@@ -87,9 +88,9 @@ def test_single_electrons():
     law = detector.law(density[0, 0] * PIXEL**2 * detector.hardware.flat, PLAN, 0)
 
     def outcome(row, count):
-        one = eqx.tree_at(lambda a: a.electrons, law, law.electrons[row, :1, None])
-        one = eqx.tree_at(lambda a: a.status, one, one.status[row, :1, None])
-        return jnp.exp(one.log_prob(count[None, None]))
+        parts = lambda a: (a.electrons, a.status)  # noqa: E731
+        one = eqx.tree_at(parts, law, (law.electrons[0, row, :1], law.status[0, 0, :1]))
+        return jnp.exp(one.log_prob(count[None]))
 
     chance = eqx.filter_jit(jax.vmap(jax.vmap(outcome, (None, 0)), (0, None)))(
         jnp.arange(4), counts
@@ -124,9 +125,9 @@ def test_law_scores():
     Two pixels and two frames have nine outcomes, so the scores and the information are
     sums and not averages. Light, threshold and read noise vary.
     """
-    law = CountingLaw(jnp.array([[0.1, 1.0]]), 0, 2.0, 0.3, 0.06)
+    law = CountingLaw(jnp.array([[0.1, 1.0]]), 0, 2.0, 1.0, 0.3, 0.06)
     outcomes = jnp.stack(jnp.meshgrid(*[jnp.arange(3.0)] * 2), -1).reshape(9, 1, 2)
-    where = lambda a: (a.electrons, a.threshold, a.read_noise)  # noqa: E731
+    where = lambda a: (a.electrons, a.threshold_e, a.read_noise_e)  # noqa: E731
     check_law(law, jax.random.key(0), where=where, outcomes=outcomes, n_draws=500)
     mapped = eqx.filter_jit(jax.vmap(CountingLaw.log_prob, (None, 0)))(law, outcomes)
     np.testing.assert_allclose(mapped[5], law.log_prob(outcomes[5]), rtol=1e-14)
@@ -140,17 +141,17 @@ def test_status_and_refusals():
 
     The score of the good pixel alone is the reference throughout.
     """
-    one = CountingLaw(jnp.array([[0.3]]), 0, 5.0, 0.3, 0.06).log_prob(
-        jnp.array([[2.0]])
-    )
+    register = (GAIN, THRESHOLD, READ)
+    one = CountingLaw([[0.3]], 0, 5.0, *register).log_prob(jnp.array([[2.0]]))
     data = jnp.array([[2.0, jnp.nan]])
     for electrons, word, reason in (
         (0.3, PIXEL_UNKNOWN, PIXEL_UNKNOWN),
         (-0.1, 0, INFEASIBLE_RATE),
         (jnp.nan, 0, NONFINITE),
-        (300.0, 0, HEAD_ACCURACY),
+        (100.0, 0, HEAD_ACCURACY),
+        (1e5, 0, HEAD_ACCURACY),
     ):
-        law = CountingLaw([[0.3, electrons]], jnp.array([[0, word]]), 5.0, 0.3, 0.06)
+        law = CountingLaw([[0.3, electrons]], jnp.array([[0, word]]), 5.0, *register)
         assert jnp.isnan(law.moments()[0][0, 1]) and jnp.isfinite(
             law.moments()[0][0, 0]
         )
@@ -163,19 +164,27 @@ def test_status_and_refusals():
         assert slope[0, 0] != 0 and slope[0, 1] == 0
         value, status = law.given(jnp.array([[2.0, 1.0]]), 0)
         assert value == -jnp.inf and status == reason
-    law = CountingLaw([[0.3, 0.3]], jnp.array([[0, SOURCE_LEFT_OUT]]), 5.0, 0.3, 0.06)
+    law = CountingLaw([[0.3, 0.3]], jnp.array([[0, SOURCE_LEFT_OUT]]), 5.0, *register)
     value, status = law.given(jnp.array([[2.0, 2.0]]), 0)
     np.testing.assert_allclose(value, 2 * one, rtol=1e-14)
     assert status == SOURCE_LEFT_OUT
     value, status = law.given(data, 0)
     assert jnp.isnan(value) and status & NONFINITE
+    for words in (jnp.zeros((2, 1, 2), int), jnp.array([[False, True]]), 1 << 40):
+        with pytest.raises((TypeError, ValueError)):
+            law.given(data, words)
+        with pytest.raises((TypeError, ValueError)):
+            CountingLaw([[0.3, 0.3]], words, 5.0, *register)
 
     detector = _detector()
     charge = jnp.full(SHAPE, 2.0).at[1, 1].set(-0.05).at[2, 2].set(-1.0)
-    status = detector.law(charge, PLAN, SOURCE_LEFT_OUT)._outcomes()[2]
-    expected = np.full(SHAPE, SOURCE_LEFT_OUT)
-    expected[2, 2] |= INFEASIBLE_RATE  # the dark charge covers -0.05 but not -1
-    np.testing.assert_array_equal(status, expected)
+    expected = np.zeros(SHAPE, int)
+    expected[2, 2] = INFEASIBLE_RATE  # the dark charge covers -0.05 but not -1
+    np.testing.assert_array_equal(detector.status(charge, PLAN), expected)
+    law = detector.law(charge, PLAN, SOURCE_LEFT_OUT)
+    np.testing.assert_array_equal(
+        law.given(jnp.zeros((1, *SHAPE)), 0).status, SOURCE_LEFT_OUT | INFEASIBLE_RATE
+    )
     for change in (
         dict(em_gain=jnp.ones(SHAPE)),
         dict(em_gain=0.0),
@@ -227,7 +236,7 @@ def test_derivatives_and_tangent():
         detector, _, charge = expose(parameters)
         mean = (weights * detector.read_out(charge, PLAN)).sum()
         variance = (weights**2 * detector.noise(charge, PLAN).variance).sum()
-        score = detector.law(charge, PLAN, 0).log_prob(data)
+        score = detector.law(charge, PLAN, 0).log_prob(data[None])
         return jnp.stack((mean, variance, score))
 
     points = jnp.array([[1.0, 1.0, 1.0, 1.0, 0.1, 0.2], [0.2, 1.5, 0.9, 2.0, 0.0, 0.1]])
@@ -247,3 +256,68 @@ def test_derivatives_and_tangent():
     moments, slope = eqx.filter_jit(jax.vmap(pulled))(points)
     np.testing.assert_allclose(moments, values[:, :2], rtol=1e-12)
     np.testing.assert_allclose(slope, slopes[:, :2, 0], rtol=1e-11)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_impossible_settings():
+    """Fails if a trial of a fit scores with a register that cannot exist.
+
+    A constructor does not see the leaves that a fit replaces. A read noise that is
+    negative or NaN must not pass for none. No frames give no counts.
+    """
+    detector = _detector()
+    charge = jnp.full(SHAPE, 2.0)
+    data = jnp.ones((1, *SHAPE))
+    score = eqx.filter_jit(lambda d, p: d.law(charge, p, 0).given(data, 0))
+    assert score(detector, PLAN).status == 0
+    for where, value in (
+        (lambda d: d.hardware.read_noise_e_rms, jnp.nan),
+        (lambda d: d.hardware.read_noise_e_rms, -READ),
+        (lambda d: d.em_gain, jnp.inf),
+        (lambda d: d.em_gain, 0.0),
+        (lambda d: d.threshold_e, -1.0),
+        (lambda d: d.hardware.clock_induced_charge_e_per_pixel_frame, -1e-3),
+    ):
+        trial = eqx.tree_at(where, detector, jnp.asarray(value))
+        value, status = score(trial, PLAN)
+        assert value == -jnp.inf and status == INVALID_SETTING
+    assert jnp.all(jnp.isnan(trial.read_out(charge, PLAN)))
+    part = eqx.tree_at(lambda p: p.n_frames, FramePlan(2.0, 20.0), jnp.asarray(2.5))
+    assert score(detector, part) == (-jnp.inf, INVALID_SETTING)
+
+    none, empty = FramePlan(2.0, 0), jnp.zeros(SHAPE)
+    np.testing.assert_array_equal(detector.read_out(empty, none), 0.0)
+    np.testing.assert_array_equal(detector.noise(empty, none).variance, 0.0)
+    law = detector.law(empty, none, 0)
+    assert law.log_prob(empty[None]) == 0 and law.log_prob(data) == -jnp.inf
+
+
+@vv.case("detector-readout", "code-verification")
+def test_unused_pixel():
+    """Fails if light that is never resolved spoils a sum that does not use it.
+
+    Pixels of 0.1 electrons per frame give the reference. The bright one, 300 electrons
+    per frame, has no weight in the first sum and hardly any in the second.
+    """
+    detector = _detector()
+    charge = jnp.full(SHAPE, 2.0)
+    bright = charge.at[1, 1].set(6000.0)
+    weights = jnp.ones(SHAPE).at[1, 1].set(0.0)
+
+    def total(charge, weights):
+        light, dark, read = detector.pull_back(weights, charge, PLAN)
+        terms = detector.dark_charge(PLAN), detector.read_terms(charge, PLAN)
+        moments = (dark * (charge + terms[0])).sum((1, 2)) + (read * terms[1]).sum(
+            (1, 2)
+        )
+        return moments, light
+
+    used = weights.at[1, 1].set(1e-9)
+    trials = jnp.stack((charge, bright, bright)), jnp.stack((weights, weights, used))
+    moments, light = eqx.filter_jit(jax.vmap(total))(*trials)
+    np.testing.assert_allclose(moments[1], moments[0], rtol=1e-14)
+    np.testing.assert_array_equal(light[1], light[0])
+    assert jnp.all(jnp.isnan(moments[2]))
+    assert detector.status(bright, PLAN)[1, 1] == HEAD_ACCURACY
+    slope = jax.grad(lambda q: total(q, weights)[0][1])(bright)
+    assert slope[1, 1] == 0 and jnp.all(jnp.isfinite(slope))

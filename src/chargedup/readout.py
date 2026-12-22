@@ -134,6 +134,12 @@ class AbstractReadout(eqx.Module):
         return sigma * jax.random.normal(key, shape=like.shape, dtype=like.dtype)
 
 
+def _refuse_flags(plan):
+    """Keep flags from the moments and draws of rates, which would ignore them."""
+    if isinstance(plan, FlaggedPlan):
+        raise ValueError("flags need chargedup.integration.IntegratingDetector")
+
+
 class CoaddedReadout(AbstractReadout):
     """Independent frames summed: Poisson shot, dark, CIC and per-frame read noise.
 
@@ -155,10 +161,12 @@ class CoaddedReadout(AbstractReadout):
 
     @override
     def charge_moments(self, rates, plan, *, dark, cic, excess):
+        _refuse_flags(plan)
         return coadded_moments(rates, plan, dark=dark, cic=cic, read=0.0, excess=excess)
 
     @override
     def draw_charge(self, key, rates, plan, *, dark, cic, excess):
+        _refuse_flags(plan)
         return coadded_draw(
             key, rates, plan, dark=dark, cic=cic, read=0.0, excess=excess
         )
@@ -174,8 +182,19 @@ class CoaddedReadout(AbstractReadout):
 class FlaggedPlan(FramePlan):
     """Ramps in which some groups are bad and some differences hold a jump.
 
-    One plan holds the flags of one exposure, because the weights of its slopes follow
-    them. They belong to the data, so take them from the record and never from a trial.
+    The flags are data. They come with the recorded frame, never from a trial, and the
+    plan that holds them is made when the law of that frame is built, because the
+    weights of its slopes follow them.
+
+    Charge that arrives at once, as a cosmic ray leaves it, is marked by when it came:
+
+    - between two groups, or in a skipped frame: a jump at the later group;
+    - inside a group of averaged frames: that group is bad. Its mean holds part of the
+      charge, so a jump alone would leave the rest in the slope.
+
+    Every bad group breaks the ramp. The groups on its two sides get a free level each,
+    which is right after a hit. A group that is only missing is treated the same way,
+    although a fit across the gap would be sound and have a smaller variance.
 
     Attributes:
         kept: Which differences between a group and the next enter the slope,
@@ -237,7 +256,10 @@ def _difference_response(
 
 @functools.cache
 def _ramp_weights(
-    n_groups: int, n_frames_per_group: int, n_drops: int, shot_to_read: float
+    n_groups: int,
+    n_frames_per_group: int,
+    n_drops: int,
+    shot_to_read_variance_ratio: float,
 ) -> tuple[np.ndarray, float, float]:
     """Frame coefficients of the uniform least-squares slope, in frame units.
 
@@ -252,7 +274,7 @@ def _ramp_weights(
         n_groups: Number of groups in the ramp, at least two.
         n_frames_per_group: Frames averaged into each group.
         n_drops: Frames skipped between groups.
-        shot_to_read: Ratio of the variances at which the weights are the best ones.
+        shot_to_read_variance_ratio: Where the weights are the best ones.
             At zero ``w_g = (u_g - mean u) / sum (u - mean u)**2`` for the mean frame
             index ``u_g`` of each group.
 
@@ -261,7 +283,7 @@ def _ramp_weights(
         term, in 1 / frame) and ``sum w**2 / n_frames_per_group`` (the read term).
     """
     light, read = _difference_response(n_groups, n_frames_per_group, n_drops)
-    covariance = shot_to_read * light @ light.T + read @ read.T
+    covariance = shot_to_read_variance_ratio * light @ light.T + read @ read.T
     weights = np.linalg.solve(covariance, np.ones(n_groups - 1))
     weights /= (n_frames_per_group + n_drops) * weights.sum()
     c = weights @ light
@@ -308,28 +330,28 @@ class RampReadout(AbstractReadout):
     detector refuses aperture rates (the aperture moments are the co-added law).
 
     The weights never follow the data or a trial, so the slope is linear in the charge.
-    With ``shot_to_read = 0`` they are the equal weights above, which are the best ones
-    for read noise alone. Otherwise they are those of generalized least squares, with
-    the covariance of the groups at that ratio. Any choice gives the same mean for a
-    steady source.
+    With ``shot_to_read_variance_ratio = 0`` they are the equal weights above, which are
+    the best ones for read noise alone. Otherwise they are those of generalized least
+    squares, with the covariance of the groups at that ratio. Any choice gives the same
+    mean for a steady source.
 
     A ``FlaggedPlan`` drops differences between groups, pixel by pixel. What is left of
     all the integrations is fitted with one slope and a free level for each unbroken
     stretch. A steady source keeps its mean and gains variance. A pixel without any
-    difference left has no slope and a variance of NaN.
+    difference left has no slope, and a variance of NaN here.
 
     Attributes:
         n_groups: Groups per integration, at least two.
         n_frames_per_group: Frames averaged into one group.
         n_drops: Frames skipped between groups.
-        shot_to_read: Electrons per detector frame over the read variance of one
-            frame, at which the weights are the best ones. Static.
+        shot_to_read_variance_ratio: Electrons per detector frame over the read variance
+            of one frame, at which the weights are the best ones. Static.
     """
 
     n_groups: int = eqx.field(static=True)
     n_frames_per_group: int = eqx.field(static=True, default=1)
     n_drops: int = eqx.field(static=True, default=0)
-    shot_to_read: float = eqx.field(static=True, default=0.0)
+    shot_to_read_variance_ratio: float = eqx.field(static=True, default=0.0)
 
     def __check_init__(self):
         """Validate the read pattern.
@@ -343,8 +365,10 @@ class RampReadout(AbstractReadout):
                 raise ValueError(f"{name} must be an integer")
             if value < low:
                 raise ValueError(f"{name} must be at least {low}")
-        if not 0 <= self.shot_to_read < math.inf:
-            raise ValueError("shot_to_read must be finite and nonnegative")
+        if not 0 <= self.shot_to_read_variance_ratio < math.inf:
+            raise ValueError(
+                "shot_to_read_variance_ratio must be finite and nonnegative"
+            )
 
     @property
     def frames_per_ramp(self) -> int:
@@ -368,11 +392,18 @@ class RampReadout(AbstractReadout):
     @override
     def label(self) -> str:
         name = f"ramp-g{self.n_groups}-f{self.n_frames_per_group}-d{self.n_drops}"
-        return name + (f"-w{self.shot_to_read:g}" if self.shot_to_read else "")
+        return name + (
+            f"-w{self.shot_to_read_variance_ratio:g}"
+            if self.shot_to_read_variance_ratio
+            else ""
+        )
 
     def _coefficients(self):
         return _ramp_weights(
-            self.n_groups, self.n_frames_per_group, self.n_drops, self.shot_to_read
+            self.n_groups,
+            self.n_frames_per_group,
+            self.n_drops,
+            self.shot_to_read_variance_ratio,
         )
 
     def _flagged(self, plan):
@@ -384,7 +415,7 @@ class RampReadout(AbstractReadout):
         pattern = (self.n_groups, self.n_frames_per_group, self.n_drops)
         light, read = map(jnp.asarray, _difference_response(*pattern))
         kept = jnp.moveaxis(plan.kept, 1, -1)
-        covariance = self.shot_to_read * light @ light.T + read @ read.T
+        covariance = self.shot_to_read_variance_ratio * light @ light.T + read @ read.T
         # A dropped difference leaves the covariance of the others as it is.
         both = kept[..., None] & kept[..., None, :]
         covariance = jnp.where(both, covariance, jnp.eye(self.n_groups - 1))
@@ -450,6 +481,7 @@ class RampReadout(AbstractReadout):
 
     def _times(self, plan: FramePlan, like: Array) -> tuple[Array, Array, Array]:
         """Detector frame time, integration count and effective time (s), per band."""
+        _refuse_flags(plan)
         frame_time = (
             align_offset(plan.frame_time_s.astype(like.dtype), like.shape)
             / self.frames_per_ramp

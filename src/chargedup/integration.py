@@ -10,32 +10,49 @@ import math
 from abc import abstractmethod
 from dataclasses import replace
 from operator import index
-from typing import override
+from typing import ClassVar, override
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import require_float64
+from hwoutils.status import NONFINITE, is_unknown
 from jax import Array
+from jax.typing import ArrayLike
 from optixstuff import FramePlan, Measure, PixelGrid
 from optixstuff import Image as SampledImage
-from optixstuff.light import Image
-from priorities import AbstractLaw, GridNoise
+from optixstuff.light import Image, _as_words
+from priorities import AbstractLaw, Gaussian, GridNoise, SetLaw
 
 from chargedup.detector import IntegratingDetector as Hardware
 from chargedup.readout import CoaddedReadout, FlaggedPlan, RampReadout
 from chargedup.response import ChargeResponse, sample_pixels
+
+INVALID_SETTING = 1 << 6
+"""A detector setting or a number of frames is impossible. A kind of unknown."""
+NO_SLOPE = 1 << 7
+"""The flags leave no difference between groups of this pixel. A kind of unknown."""
 
 _GUARD_PX = 6
 _STATUS_EXTRA_PX = 4
 
 
 class AbstractDetector(eqx.Module):
-    """A detector on a native pixel grid in arcsec."""
+    """A detector on a native pixel grid in arcsec.
+
+    Attributes:
+        grid: The recorded pixels.
+        margin_px: How far charge and coupling reach, in pixels.
+        gaussian_reads: Whether ``read_out`` and ``noise`` are the whole law of a read.
+            If so, reads that share unknowns belong in one ``priorities.SetLaw``, which
+            integrates them out. If not, each read is scored by ``law``, and what they
+            share has a value in the fit and a prior of its own.
+    """
 
     grid: eqx.AbstractVar[PixelGrid]
     margin_px: eqx.AbstractVar[int]
+    gaussian_reads: eqx.AbstractClassVar[bool]
 
     @abstractmethod
     def cells(self) -> PixelGrid:
@@ -55,26 +72,31 @@ class AbstractDetector(eqx.Module):
 
     @abstractmethod
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
-        """Return the variance of one read. Map over exposures for a set of frames.
+        """Return the variance of one read. Map over exposures for a set of frames."""
 
-        It is the variance of the record for every detector. It is the whole law
-        only where ``law`` returns None.
+    @abstractmethod
+    def status(self, charge: Array, plan: FramePlan) -> Array:
+        """Say why this detector cannot predict a recorded pixel, with 0 where it can.
+
+        ``read_out`` and ``noise`` are NaN where a word is unknown. The words of the
+        light are not included. A weighted sum is refused where a word is unknown and
+        the weight is not zero, and ``pull_back`` then gives NaN.
         """
 
-    def law(self, charge: Array, plan: FramePlan, status: Array) -> AbstractLaw | None:
-        """Return the law of one read where a Gaussian is not the model.
+    @abstractmethod
+    def law(self, charge: Array, plan: FramePlan, status: ArrayLike) -> AbstractLaw:
+        """Return the law of one read at fixed unknowns.
 
-        None says that read_out and noise are the law. Shared unknowns can then be
-        integrated out. A law returned here holds at fixed unknowns: a drift, a
-        calibration or a star image is a free value of the fit, scored by its own
-        prior, and enters through charge.
+        Its values have the shape ``(1, *grid.shape)``, an exposure axis first as in
+        ``priorities.SetLaw``. It also has ``given(data, status)``, which leaves out bad
+        pixels and returns a record with ``log_prob`` and ``status``.
 
         Args:
-            charge: Gathered charge on the grid of ``gather``.
+            charge: All the charge of the read, on the grid of ``gather``. Add the
+                components first: a count of a sum is not the sum of the counts.
             plan: Schedule of the read.
-            status: Status words of the prediction, which broadcast to grid.
+            status: Status words of the light, integers that broadcast to grid.
         """
-        return None
 
     @abstractmethod
     def dark_charge(self, plan: FramePlan) -> Array:
@@ -85,7 +107,8 @@ class AbstractDetector(eqx.Module):
         """Return the mean and variance, (2, *grid.shape), that charge does not carry.
 
         For a record that is not linear in the charge these are the values at zero
-        charge of the tangents at the given charge.
+        charge of the tangents at the given charge. They are zero where ``status`` is
+        unknown: ``pull_back`` refuses a sum that uses such a pixel.
         """
 
     @abstractmethod
@@ -98,7 +121,7 @@ class AbstractDetector(eqx.Module):
         density on cells(), the charge rows with dark_charge(plan) and the read rows
         with read_terms(charge, plan). The sum of the three is the mean and the
         variance of the weighted sum. It is exact at the given charge, and at every
-        charge for a detector that is linear.
+        charge for a detector that is linear. A pixel of no weight cannot spoil it.
         """
 
 
@@ -354,12 +377,38 @@ class AbstractPixelArray(AbstractDetector):
         (light,) = jax.linear_transpose(integrate, shape)(charge_rows)
         return light
 
-    def _check_weights(self, weights):
+    def _settings_status(self):
+        """Repeat the checks of the constructor on leaves that a fit has replaced."""
+        h = self.hardware
+        # The constructors fix the excess noise of ramps and counts, and allow a ramp
+        # no clock-induced charge.
+        ramp = type(h.readout) is RampReadout
+        free_excess = self.gaussian_reads and not ramp
+        ranges = [
+            (h.dark_current_e_per_pixel_s, 0.0, math.inf),
+            (h.clock_induced_charge_e_per_pixel_frame, 0.0, 0.0 if ramp else math.inf),
+            (h.read_noise_e_rms, 0.0, math.inf),
+            (h.excess_noise_factor_sq, 1.0, math.inf if free_excess else 1.0),
+            (h.survival_fraction, 0.0, 1.0),
+        ]
+        if h.flat is not None:
+            ranges.append((h.flat, jnp.finfo(h.flat.dtype).tiny, math.inf))
+        if h.ipc is not None:
+            ranges += [(h.ipc.neighbours, 0.0, 1.0), (h.ipc.neighbours.sum(), 0.0, 1.0)]
+        good = [
+            jnp.all(jnp.isfinite(x) & (x >= low) & (x <= high))
+            for x, low, high in ranges
+        ]
+        word = jnp.where(jnp.all(jnp.stack(good)), 0, INVALID_SETTING)
+        return word.astype(jnp.int32)
+
+    def _used_weights(self, weights, known):
+        """Check aperture weights, and make those of an unknown pixel NaN if used."""
         if weights.shape != self.grid.shape:
             raise ValueError("weights must match the native grid")
         w = as_float_leaf(weights)
         require_float64("aperture weights", w)
-        return w
+        return jnp.where((w != 0) & ~known, jnp.nan, w)
 
 
 class IntegratingDetector(AbstractPixelArray):
@@ -381,6 +430,7 @@ class IntegratingDetector(AbstractPixelArray):
             once after coupling.
     """
 
+    gaussian_reads: ClassVar[bool] = True
     offset_e: Array = eqx.field(default=0.0, converter=as_float_leaf, kw_only=True)
 
     def __check_init__(self):
@@ -410,13 +460,24 @@ class IntegratingDetector(AbstractPixelArray):
             total = total * self._window(jnp.ones((), dtype=total.dtype), r)
         return ipc.couple(total)[r : r + ny, r : r + nx]
 
-    @override
-    def read_out(self, charge: Array, plan: FramePlan) -> Array:
-        """Couple gathered charge and dark electrons before cutting the window."""
+    def _mean(self, charge, plan):
         self._check_charge(charge)
         reported = self.hardware.readout.effective_time_fraction
         total = (charge + self.dark_charge(plan)) * reported
         return self._record(total) + self.offset_e
+
+    @override
+    def status(self, charge: Array, plan: FramePlan) -> Array:
+        words = jnp.where(jnp.isfinite(self._mean(charge, plan)), 0, NONFINITE)
+        if isinstance(plan, FlaggedPlan):
+            words |= jnp.where(jnp.any(plan.kept, axis=(0, 1)), 0, NO_SLOPE)
+        return words.astype(jnp.int32) | self._settings_status()
+
+    @override
+    def read_out(self, charge: Array, plan: FramePlan) -> Array:
+        """Couple gathered charge and dark electrons before cutting the window."""
+        known = ~is_unknown(self.status(charge, plan))
+        return jnp.where(known, self._mean(charge, plan), jnp.nan)
 
     def charge_variance(self, charge: Array, plan: FramePlan) -> Array:
         """Independent variance in electrons squared on charge_grid before IPC."""
@@ -449,13 +510,37 @@ class IntegratingDetector(AbstractPixelArray):
         before = self.charge_variance(charge, plan)
         if self.hardware.ipc is not None:
             raise ValueError("coupled charge requires a full covariance likelihood")
-        return GridNoise(before, self.read_variance(plan))
+        known = ~is_unknown(self.status(charge, plan))
+        return GridNoise(
+            jnp.where(known, before, jnp.nan),
+            jnp.where(known, self.read_variance(plan), jnp.nan),
+        )
+
+    @override
+    def law(self, charge: Array, plan: FramePlan, status: ArrayLike) -> SetLaw:
+        """Return the Gaussian law of one read that shares nothing with another.
+
+        Coupled pixels are refused, as in ``noise``.
+        """
+        shape = self.grid.shape
+        words = jnp.broadcast_to(_as_words(status), shape) | self.status(charge, plan)
+        noise = self.noise(charge, plan)
+        return SetLaw(
+            self.read_out(charge, plan)[None],
+            words[None],
+            GridNoise(noise.before[None], noise.after[None]),
+            None,
+            jnp.zeros((1, *shape, 0)),
+            Gaussian((), jnp.zeros(0), jnp.zeros((0, 0))),
+            ((),),
+        )
 
     @override
     def read_terms(self, charge: Array, plan: FramePlan) -> Array:
         """The electronic offset and the read variance, whatever the charge."""
+        known = ~is_unknown(self.status(charge, plan))
         terms = (self.offset_e, self.read_variance(plan))
-        return jnp.stack([jnp.broadcast_to(term, self.grid.shape) for term in terms])
+        return jnp.stack([jnp.where(known, term, 0.0) for term in terms])
 
     @override
     def pull_back(
@@ -468,10 +553,11 @@ class IntegratingDetector(AbstractPixelArray):
         The first two variance rows include the excess noise factor squared.
         This linear variance calculation assumes nonnegative photocharge.
         """
-        w = self._check_weights(weights)
-        self._check_charge(charge)
+        w = self._used_weights(weights, ~is_unknown(self.status(charge, plan)))
         layout = jax.ShapeDtypeStruct(self.charge_grid.shape, w.dtype)
         (u,) = jax.linear_transpose(self._record, layout)(w)
         reported = self.hardware.readout.effective_time_fraction
-        rows = jnp.stack((reported * u, self._variance_per_electron(plan) * u**2))
+        # A pixel that no weight reaches may have no variance.
+        variance = jnp.where(u != 0, self._variance_per_electron(plan), 0.0)
+        rows = jnp.stack((reported * u, variance * u**2))
         return self._pull_light(rows), rows, jnp.stack((w, w**2))
