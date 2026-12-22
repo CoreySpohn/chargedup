@@ -18,7 +18,7 @@ from priorities import INVALID_VARIANCE, Gaussian, SetLaw
 
 from chargedup import ChargeResponse, InterpixelCapacitance, RampReadout
 from chargedup import IntegratingDetector as Hardware
-from chargedup.integration import INCOMPLETE_DENSITY, IntegratingDetector, ReadPlan
+from chargedup.integration import INCOMPLETE_DENSITY, IntegratingDetector
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires float64")
 
@@ -26,7 +26,7 @@ PIXEL = 0.125  # arcsec
 SHAPE = (4, 5)
 
 
-def _detector(shape=SHAPE, **effects):
+def _detector(shape=SHAPE, *, offset_e=0.0, **effects):
     defaults = dict(
         response=ChargeResponse(1.5, max_sigma_um=2.0),
         pixel_pitch_um=(10.0, 15.0),
@@ -40,7 +40,9 @@ def _detector(shape=SHAPE, **effects):
         gain_e_per_dn=2.5,
     )
     return IntegratingDetector(
-        Hardware(pixel_scale_arcsec=PIXEL, shape=shape, **(defaults | effects)), 2
+        Hardware(pixel_scale_arcsec=PIXEL, shape=shape, **(defaults | effects)),
+        2,
+        offset_e=offset_e,
     )
 
 
@@ -131,7 +133,11 @@ def test_sampling_and_status():
         with pytest.raises(ValueError):
             d.gather(bad)
     with pytest.raises(ValueError, match="covariance"):
-        eqx.filter_jit(d.noise)(jnp.ones(SHAPE), ReadPlan(FramePlan(1.0, 1)))
+        eqx.filter_jit(d.noise)(jnp.ones(SHAPE), FramePlan(1.0, 1))
+    with pytest.raises(ValueError, match="scalar frame"):
+        d.dark_charge(FramePlan([1.0], 1))
+    with pytest.raises(ValueError, match="offset"):
+        _detector(offset_e=jnp.zeros((2, 3)))
     with pytest.raises(ValueError, match="pose"):
         _detector(registration_mas=(1.0, 0.0))
     with pytest.raises(ValueError, match="CoaddedReadout"):
@@ -149,18 +155,21 @@ def test_weighted_moments():
     Compare a non-symmetric three-tap matrix with zero physical edges to
     the whole path. Allow 128 peak ulps for two FFTs and dense contractions.
     """
-    d = _detector(ipc=InterpixelCapacitance([[0.2, 0.0, 0.1]]))
+    d = _detector(
+        ipc=InterpixelCapacitance([[0.2, 0.0, 0.1]]),
+        offset_e=jnp.arange(20.0).reshape(SHAPE),
+    )
     grid = d.cells()
     x, y = grid.coordinates()
     density = 500 + 300 * jnp.cos(2 * jnp.pi * (x / (9 * PIXEL) + y / (8 * PIXEL)))
-    plan = ReadPlan(FramePlan(2.0, 3), jnp.arange(20.0).reshape(SHAPE))
+    plan = FramePlan(2.0, 3)
     weights = jnp.sin(jnp.arange(40.0)).reshape(2, *SHAPE)
     row = 0.7 * np.eye(5) + 0.2 * np.eye(5, k=1) + 0.1 * np.eye(5, k=-1)
     kernel = np.kron(np.eye(4), row)
     charge = d.gather(Image(density, 0, grid, (), "density", 2.0)).data
     dark = 0.3 * 6 + 0.4 * 3
     total = np.asarray(charge).ravel() + dark
-    mean = kernel @ total + np.asarray(plan.offset_e).ravel()
+    mean = kernel @ total + np.asarray(d.offset_e).ravel()
     covariance = kernel @ np.diag(1.3 * total) @ kernel.T + 3 * 1.7**2 * np.eye(20)
     _close(d.read_out(charge, plan).ravel(), mean)
 
@@ -168,8 +177,8 @@ def test_weighted_moments():
         light, added, read = detector.pull_back(w)
         return (
             (light * density).sum((1, 2))
-            + added.sum((1, 2)) * dark
-            + (read * jnp.stack((plan.offset_e, jnp.full(SHAPE, 3 * 1.7**2)))).sum(
+            + (added * detector.dark_charge(plan)).sum((1, 2))
+            + (read * jnp.stack((detector.offset_e, detector.read_variance(plan)))).sum(
                 (1, 2)
             )
         )
@@ -205,8 +214,8 @@ def test_coadd_and_draws():
     64 peak ulps. For 1600 normal draws use five standard errors on each
     mean and variance (about 0.18 relative on variance, 40 pixels).
     """
-    d = _detector(response=None)
-    plan = ReadPlan(FramePlan(2.0, 3), 4.0)
+    d = _detector(response=None, offset_e=4.0)
+    plan = FramePlan(2.0, 3)
     nodes = jnp.array([500.0, 600.0])
 
     def expose(detector, scale):
@@ -228,7 +237,7 @@ def test_coadd_and_draws():
         rates = Rates(
             (Band(500.0, 600.0),), "electron", planet=scale * 6 * jnp.ones((1, *SHAPE))
         )
-        mean, variance = d.hardware.mean_and_variance(rates, plan.frames, offset=4.0)
+        mean, variance = d.hardware.mean_and_variance(rates, plan, offset=4.0)
         _close(law.center[i], mean[0])
         _close(law.variance[i], variance[0])
     n = 1600
@@ -248,7 +257,7 @@ def test_trial_and_bad_read():
     One bad read removes only its own likelihood. Test that the score still
     uses the adjacent pixel to floating-point accuracy (64 peak ulps).
     """
-    plan = ReadPlan(FramePlan(2.0, 3))
+    plan = FramePlan(2.0, 3)
     charges = jnp.ones((1, *SHAPE)).at[0, 1, 2].set(-0.1)
     d = _detector()
     noise = d.noise(charges[0], plan)
@@ -271,7 +280,7 @@ def test_trial_and_bad_read():
 
 @vv.case("detector-gradient", "code-verification")
 def test_count_derivatives():
-    """Fails if light, diffusion, dark current or gain loses its derivative.
+    """Fails if light, diffusion, dark, gain or offset loses its derivative.
 
     The selected pixel probes a nonconstant Fourier mode. Compare both
     moments in counts to central differences at step 1e-4 (truncation
@@ -279,21 +288,22 @@ def test_count_derivatives():
     eager and mapped Jacobians to 128 peak ulps.
     """
     d = _detector()
-    plan = ReadPlan(FramePlan(2.0, 3), 0.7)
+    plan = FramePlan(2.0, 3)
     grid = d.cells()
     x, _ = grid.coordinates()
     pattern = 5 + 4 * jnp.cos(2 * jnp.pi * 3 * x / (7 * PIXEL))
 
     def counts(parameters):
-        level, sigma, dark, gain = parameters
+        level, sigma, dark, gain, offset = parameters
         detector = eqx.tree_at(
             lambda a: (
                 a.hardware.response.diffusion_sigma_um,
                 a.hardware.dark_current_e_per_pixel_s,
                 a.hardware.gain_e_per_dn,
+                a.offset_e,
             ),
             d,
-            (sigma, dark, gain),
+            (sigma, dark, gain, offset),
         )
         light = Image(level * pattern / PIXEL**2, 0, grid, (), "density", 4.0)
         charge = detector.gather(light).data
@@ -302,7 +312,7 @@ def test_count_derivatives():
         scale = detector.hardware.gain_e_per_dn
         return jnp.stack((mean[1, 2] / scale, variance[1, 2] / scale**2))
 
-    points = jnp.array([[1.0, 1.5, 0.3, 2.5], [1.2, 1.1, 0.6, 2.0]])
+    points = jnp.array([[1.0, 1.5, 0.3, 2.5, 0.7], [1.2, 1.1, 0.6, 2.0, -1.0]])
     check_grads(
         counts,
         (points[0],),
@@ -315,5 +325,6 @@ def test_count_derivatives():
     jac = jax.jacrev(counts)
     mapped = eqx.filter_jit(jax.vmap(jac))(points)
     for point, derivative in zip(points, mapped, strict=True):
-        assert jnp.all(derivative != 0)
+        assert jnp.all(derivative[:, :-1] != 0)
+        _close(derivative[:, -1], jnp.array([1 / point[3], 0.0]))
         _close(derivative, jac(point), 128)

@@ -31,23 +31,6 @@ INCOMPLETE_DENSITY = 1 << 17
 """Some light is missing from the density used for Fourier interpolation."""
 
 
-class ReadPlan(eqx.Module):
-    """One exposure with a scalar frame plan and a pedestal for the whole coadd.
-
-    The electronic offset in electrons is a scalar or a native pixel map.
-    It is added after coupling and contributes no shot noise.
-    """
-
-    frames: FramePlan
-    offset_e: Array = eqx.field(default=0.0, converter=as_float_leaf)
-
-    def __check_init__(self):
-        """Require a single exposure at the detector precision."""
-        if self.frames.frame_time_s.ndim or self.frames.n_frames.ndim:
-            raise ValueError("one exposure needs scalar frame time and count")
-        require_float64("read plan", self)
-
-
 class AbstractDetector(eqx.Module):
     """A detector on a native pixel grid in arcsec."""
 
@@ -67,11 +50,11 @@ class AbstractDetector(eqx.Module):
         """Collect a density per arcsec squared into totals per native pixel."""
 
     @abstractmethod
-    def read_out(self, charge: Array, plan: ReadPlan) -> Array:
+    def read_out(self, charge: Array, plan: FramePlan) -> Array:
         """Return mean recorded electrons from total photocharge (ny, nx)."""
 
     @abstractmethod
-    def noise(self, charge: Array, plan: ReadPlan) -> GridNoise:
+    def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
         """Return noise for one read. Map over exposures for a set of frames."""
 
     @abstractmethod
@@ -84,17 +67,25 @@ class IntegratingDetector(AbstractDetector):
 
     The native grid covers the whole active array. Coupling loses charge
     outside it. To model a crop, read the full detector and crop afterward.
-    A bad read belongs in the data status only. Its charge can still reach
-    neighboring pixels.
+    A bad read belongs in the data status. A hot pixel can also contaminate
+    its neighbors through coupling. The data owner must mark those reads too.
+
+    The detector adds the scalar or recorded pixel map offset_e once after
+    coupling. The caller accounts for read_time_s and overlaps_read when
+    scheduling frames and applies gain_e_per_dn when converting to counts.
     """
 
     hardware: Hardware
     oversample: int = eqx.field(default=1, static=True, converter=index)
 
+    offset_e: Array = eqx.field(default=0.0, converter=as_float_leaf, kw_only=True)
+
     def __check_init__(self):
         """Reject hardware settings that would be ignored or misaligned."""
         h = self.hardware
-        require_float64("integrating detector", h)
+        require_float64("integrating detector", h, self.offset_e)
+        if self.offset_e.shape not in ((), self.grid.shape):
+            raise ValueError("expected a scalar or recorded offset map")
         if type(h.readout) is not CoaddedReadout:
             raise ValueError("only CoaddedReadout is supported")
         if h.survival_fraction.ndim:
@@ -188,45 +179,64 @@ class IntegratingDetector(AbstractDetector):
         status = status | jnp.where(missing, jnp.int32(INCOMPLETE_DENSITY), 0)
         return Image(charge, status, self.grid, light.axes, "total")
 
-    def _dark(self, charge, plan):
-        """Dark and clock-induced electrons accumulated before coupling."""
+    @staticmethod
+    def _check_plan(plan: FramePlan):
+        if plan.frame_time_s.ndim or plan.n_frames.ndim:
+            raise ValueError("one exposure needs scalar frame time and count")
+        require_float64("frame plan", plan)
+
+    def dark_charge(self, plan: FramePlan) -> Array:
+        """Dark and clock-induced electrons per charge pixel before coupling."""
         h = self.hardware
-        require_float64("photocharge", charge)
-        if charge.shape != h.shape or plan.offset_e.shape not in ((), h.shape):
-            raise ValueError("expected native charge and a scalar or native offset")
-        return (
-            h.dark_current_e_per_pixel_s * plan.frames.live_time_s
-            + h.clock_induced_charge_e_per_pixel_frame * plan.frames.n_frames
+        self._check_plan(plan)
+        dark = (
+            h.dark_current_e_per_pixel_s * plan.live_time_s
+            + h.clock_induced_charge_e_per_pixel_frame * plan.n_frames
         )
+        return jnp.broadcast_to(dark, self.grid.shape)
+
+    def read_variance(self, plan: FramePlan) -> Array:
+        """Independent read variance in electrons squared per recorded pixel."""
+        h = self.hardware
+        self._check_plan(plan)
+        read = jnp.broadcast_to(h.read_noise_e_rms, self.grid.shape)
+        return h.readout.read_variance(plan, read, read)
 
     @override
-    def read_out(self, charge: Array, plan: ReadPlan) -> Array:
-        total = charge + self._dark(charge, plan)
+    def read_out(self, charge: Array, plan: FramePlan) -> Array:
+        require_float64("photocharge", charge)
+        if charge.shape != self.grid.shape:
+            raise ValueError("expected charge on the detector grid")
+        total = charge + self.dark_charge(plan)
         ipc = self.hardware.ipc
-        return (total if ipc is None else ipc.couple(total)) + plan.offset_e
+        return (total if ipc is None else ipc.couple(total)) + self.offset_e
 
     @override
-    def noise(self, charge: Array, plan: ReadPlan) -> GridNoise:
+    def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
         """Keep signed trial means but give negative photocharge no shot noise.
 
         The dark and read terms remain. A recorded pixel with zero total
-        variance makes the Gaussian score invalid.
+        variance makes the Gaussian score invalid. In a faint dark hole,
+        hold the noise at the last accepted fit while scoring trial means.
+        Refresh it after accepting a step.
         """
         h = self.hardware
         if h.ipc is not None:
             raise ValueError("coupled charge requires a full covariance likelihood")
+        require_float64("photocharge", charge)
+        if charge.shape != self.grid.shape:
+            raise ValueError("expected charge on the detector grid")
         photo = jnp.where(jnp.isfinite(charge) & (charge < 0), 0.0, charge)
-        before = (photo + self._dark(charge, plan)) * h.excess_noise_factor_sq
-        after = h.readout.read_variance(plan.frames, before, h.read_noise_e_rms)
-        return GridNoise(before, after)
+        before = (photo + self.dark_charge(plan)) * h.excess_noise_factor_sq
+        return GridNoise(before, self.read_variance(plan))
 
     @override
     def pull_back(self, weights: Array) -> tuple[Array, Array, Array]:
         """Pull one native aperture back to the independent noise sources.
 
         Each result has rows (mean, variance). Contract the light rows with
-        the density, the charge rows with dark plus clock-induced electrons
-        and the read rows with pedestal and read variance, respectively.
+        the density, the charge rows with dark_charge(plan) and the read
+        rows with offset_e and read_variance(plan), respectively.
         The first two variance rows include the excess noise factor squared.
         This linear variance calculation assumes nonnegative photocharge.
         """
