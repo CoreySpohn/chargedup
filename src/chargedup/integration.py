@@ -8,6 +8,7 @@ in electrons per count and the variance by its square.
 
 import math
 from abc import abstractmethod
+from dataclasses import replace
 from operator import index
 from typing import override
 
@@ -16,7 +17,6 @@ import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import require_float64
-from hwoutils.status import is_unknown
 from jax import Array
 from optixstuff import FramePlan, Measure, PixelGrid
 from optixstuff import Image as SampledImage
@@ -27,8 +27,8 @@ from chargedup.detector import IntegratingDetector as Hardware
 from chargedup.readout import CoaddedReadout
 from chargedup.response import ChargeResponse, sample_pixels
 
-INCOMPLETE_DENSITY = 1 << 17
-"""Some light is missing from the density used for Fourier interpolation."""
+_GUARD_PX = 6
+_STATUS_EXTRA_PX = 4
 
 
 class AbstractDetector(eqx.Module):
@@ -51,7 +51,7 @@ class AbstractDetector(eqx.Module):
 
     @abstractmethod
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
-        """Return mean recorded electrons from total photocharge (ny, nx)."""
+        """Return mean recorded electrons on grid from the full gathered charge."""
 
     @abstractmethod
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
@@ -65,8 +65,12 @@ class AbstractDetector(eqx.Module):
 class IntegratingDetector(AbstractDetector):
     """Integrating hardware with a fixed number of samples per pixel side.
 
-    The native grid covers the whole active array. Coupling loses charge
-    outside it. To model a crop, read the full detector and crop afterward.
+    By default grid covers the hardware array. For a window, set shape
+    and the zero-based origin_yx of its first pixel in the array. The
+    charge grid extends by the coupling radius on all sides of a window.
+    Pixels outside the physical array hold zero charge. Hardware maps
+    always cover the full array.
+
     A bad read belongs in the data status. A hot pixel can also contaminate
     its neighbors through coupling. The data owner must mark those reads too.
 
@@ -77,13 +81,28 @@ class IntegratingDetector(AbstractDetector):
 
     hardware: Hardware
     oversample: int = eqx.field(default=1, static=True, converter=index)
-
+    origin_yx: tuple[int, int] = eqx.field(
+        default=(0, 0),
+        static=True,
+        kw_only=True,
+        converter=lambda xy: tuple(map(index, xy)),
+    )
+    shape: tuple[int, int] | None = eqx.field(
+        default=None,
+        static=True,
+        kw_only=True,
+        converter=lambda shape: None if shape is None else tuple(map(index, shape)),
+    )
     offset_e: Array = eqx.field(default=0.0, converter=as_float_leaf, kw_only=True)
 
     def __check_init__(self):
         """Reject hardware settings that would be ignored or misaligned."""
         h = self.hardware
         require_float64("integrating detector", h, self.offset_e)
+        row, col = self.origin_yx
+        ny, nx = self.grid.shape
+        if row < 0 or col < 0 or row + ny > h.shape[0] or col + nx > h.shape[1]:
+            raise ValueError("window must lie inside the hardware array")
         if self.offset_e.shape not in ((), self.grid.shape):
             raise ValueError("expected a scalar or recorded offset map")
         if type(h.readout) is not CoaddedReadout:
@@ -107,8 +126,45 @@ class IntegratingDetector(AbstractDetector):
 
     @property
     def grid(self) -> PixelGrid:
-        """Native detector pixels."""
-        return self.hardware.grid
+        """Recorded pixels in the physical array's coordinate system."""
+        grid = self.hardware.grid
+        if self.shape is None:
+            return grid
+        row, col = self.origin_yx
+        return replace(
+            grid,
+            shape=self.shape,
+            center_x=grid.center_x - col,
+            center_y=grid.center_y - row,
+        )
+
+    @property
+    def _reach(self) -> int:
+        return (
+            0 if self.grid.shape == self.hardware.shape else self.hardware._ipc_reach()
+        )
+
+    @property
+    def charge_grid(self) -> PixelGrid:
+        """Native pixels that can feed the recorded grid before coupling."""
+        return self.grid.padded(self._reach)
+
+    def _window(self, value, margin):
+        """Read a scalar or hardware map, assigning zero off the array."""
+        if self.grid.shape == self.hardware.shape:
+            return jnp.broadcast_to(value, self.hardware.shape)
+        y, x = self.origin_yx
+        ny, nx = self.grid.shape
+        rows = jnp.arange(y - margin, y + ny + margin)[:, None]
+        cols = jnp.arange(x - margin, x + nx + margin)
+        inside = (
+            (rows >= 0)
+            & (rows < self.hardware.shape[0])
+            & (cols >= 0)
+            & (cols < self.hardware.shape[1])
+        )
+        patch = value if value.ndim == 0 else value[rows, cols]
+        return jnp.where(inside, patch, 0.0)
 
     @property
     def margin_px(self) -> int:
@@ -117,7 +173,8 @@ class IntegratingDetector(AbstractDetector):
 
     @override
     def cells(self) -> PixelGrid:
-        return self.grid.refined(self.oversample, self.margin_px)
+        """Sample real light through the physical margin and six guard pixels."""
+        return self.grid.refined(self.oversample, self.margin_px + _GUARD_PX)
 
     @override
     def quantum_yield(self, nodes_nm: Array) -> Array:
@@ -127,33 +184,67 @@ class IntegratingDetector(AbstractDetector):
     def _integrate(self, data, axes, cutoff_per_sample):
         """The linear part shared by collection and its transpose."""
         h = self.hardware
-        samples = SampledImage(
-            data,
-            self.cells(),
-            axes,
-            Measure.density("grid"),
-            "electron",
-            "band_limited",
-            cutoff_cycles_per_sample=(cutoff_per_sample,) * 2,
-        )
+        cells = self.cells()
+        # A cumulative binomial kernel gives a smooth step with a high-order
+        # zero at Nyquist. Only samples in the outer guard are attenuated.
+        n = _GUARD_PX * self.oversample
+        steps = [math.comb(n, i) / 2**n for i in range(n)]
+        ramp = jnp.cumsum(jnp.asarray(steps, dtype=data.dtype))
+
+        def taper(length):
+            return jnp.concatenate(
+                (ramp, jnp.ones(length - 2 * n, dtype=data.dtype), ramp[::-1])
+            )
+
+        window = taper(cells.shape[0])[:, None] * taper(cells.shape[1])
         # A bare box is the zero-width limit, independent of physical pitch.
         response, pitch = h.response, h.pixel_pitch_um
         if response is None:
             response, pitch = ChargeResponse(0.0, max_sigma_um=0.0), (1.0, 1.0)
-        return h._flat(sample_pixels(samples, self.grid, response, pitch).data)
+
+        grid = self.charge_grid
+
+        def collect(values, names):
+            samples = SampledImage(
+                values,
+                cells,
+                names,
+                Measure.density("grid"),
+                "electron",
+                "band_limited",
+                cutoff_cycles_per_sample=(cutoff_per_sample,) * 2,
+            )
+            return sample_pixels(samples, grid, response, pitch).data
+
+        # Calibrate out the taper's small response to uniform illumination.
+        # This factor is independent of the incident field.
+        unit = collect(window, ()) / grid.pixel_area
+        charge = collect(data * window, axes) / unit
+        if self.grid.shape == h.shape:
+            return h._flat(charge)
+        return charge * h.flat_window(
+            self.origin_yx, self.grid.shape, self._reach, dtype=data.dtype
+        )
 
     @override
     def gather(self, light: Image) -> Image:
-        """Integrate the periodic band-limited density, then apply the flat.
+        """Integrate a density onto charge_grid and apply the flat.
 
-        The returned status already covers the recorded pixel, including
-        coupling. Combine it over components before scoring. Bits spread by
-        physical reach, including fitted taps. A finite sample must contain
-        the light that is known, even if another contribution is unknown.
-        Replace nonfinite samples with zero before the transform. Fourier
-        interpolation has global support, so any unknown sample also marks
-        the entire plane INCOMPLETE_DENSITY (left out). Only a complete
-        band-limited plane has the exact integral guarantee.
+        A flat measured in even light includes diffusion. Apply it after
+        diffusion and pixel integration. Absorber sensitivity variations
+        before diffusion would require a different model.
+
+        Fourier interpolation on a finite patch is approximate. For a
+        separable sinc-squared spot at or half a pixel beyond the edge of
+        a 32-pixel square, errors were below 2e-4, 2e-6 and 1e-6 of peak
+        at 1, 2 and 3 samples per pixel (cutoffs 0.25, 0.5 and 1 cycle
+        per pixel). These are examples, not bounds near Nyquist.
+
+        Keep finite contributions even where another source is unknown.
+        Nonfinite samples enter as zero. Status spreads by margin_px plus
+        four pixels for interpolation. Fourier tails can extend farther.
+        Combine status over components and take the central grid.shape
+        for the recorded frame. Coupling is already included in the reach.
         """
         if light.grid != self.cells():
             raise ValueError("light must be sampled on detector.cells()")
@@ -166,18 +257,23 @@ class IntegratingDetector(AbstractDetector):
         values = jnp.where(jnp.isfinite(light.data), light.data, 0.0)
         charge = self._integrate(values, light.axes, cutoff)
         leading = (1,) * len(light.axes)
-        width = q * (2 * self.margin_px + 1)
+        radius = self.margin_px + _STATUS_EXTRA_PX
+        width = 2 * radius + 1
+        # First combine the subpixels. A native sliding OR then covers
+        # the physical reach and the interpolation neighborhood.
+        ny, nx = light.grid.shape
+        words = light.status.reshape((*light.data.shape[:-2], ny // q, q, nx // q, q))
+        words = jnp.bitwise_or.reduce(words, axis=(-3, -1))
+        border = _GUARD_PX - _STATUS_EXTRA_PX - self._reach
         status = jax.lax.reduce_window(
-            light.status,
+            words,
             jnp.int32(0),
             jax.lax.bitwise_or,
             (*leading, width, width),
-            (*leading, q, q),
-            "VALID",
+            (*leading, 1, 1),
+            ((0, 0),) * len(leading) + ((-border, -border),) * 2,
         )
-        missing = jnp.any(is_unknown(light.status), axis=(-2, -1), keepdims=True)
-        status = status | jnp.where(missing, jnp.int32(INCOMPLETE_DENSITY), 0)
-        return Image(charge, status, self.grid, light.axes, "total")
+        return Image(charge, status, self.charge_grid, light.axes, "total")
 
     @staticmethod
     def _check_plan(plan: FramePlan):
@@ -189,27 +285,48 @@ class IntegratingDetector(AbstractDetector):
         """Dark and clock-induced electrons per charge pixel before coupling."""
         h = self.hardware
         self._check_plan(plan)
-        dark = (
-            h.dark_current_e_per_pixel_s * plan.live_time_s
-            + h.clock_induced_charge_e_per_pixel_frame * plan.n_frames
-        )
-        return jnp.broadcast_to(dark, self.grid.shape)
+        dark = self._window(h.dark_current_e_per_pixel_s, self._reach)
+        cic = self._window(h.clock_induced_charge_e_per_pixel_frame, self._reach)
+        return dark * plan.live_time_s + cic * plan.n_frames
 
     def read_variance(self, plan: FramePlan) -> Array:
         """Independent read variance in electrons squared per recorded pixel."""
         h = self.hardware
         self._check_plan(plan)
-        read = jnp.broadcast_to(h.read_noise_e_rms, self.grid.shape)
+        read = self._window(h.read_noise_e_rms, 0)
         return h.readout.read_variance(plan, read, read)
+
+    def _check_charge(self, charge):
+        require_float64("photocharge", charge)
+        if charge.shape != self.charge_grid.shape:
+            raise ValueError(
+                "expected charge on charge_grid, including the coupling margin"
+            )
+
+    def _record(self, total):
+        ipc = self.hardware.ipc
+        if ipc is None:
+            return total
+        r = self._reach
+        ny, nx = self.grid.shape
+        if r:
+            # A caller may add a shared image to the gathered charge.
+            # Even then there is no physical pixel beyond the array.
+            total = total * self._window(jnp.ones((), dtype=total.dtype), r)
+        return ipc.couple(total)[r : r + ny, r : r + nx]
 
     @override
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
-        require_float64("photocharge", charge)
-        if charge.shape != self.grid.shape:
-            raise ValueError("expected charge on the detector grid")
-        total = charge + self.dark_charge(plan)
-        ipc = self.hardware.ipc
-        return (total if ipc is None else ipc.couple(total)) + self.offset_e
+        """Couple gathered charge and dark electrons before cutting the window."""
+        self._check_charge(charge)
+        return self._record(charge + self.dark_charge(plan)) + self.offset_e
+
+    def charge_variance(self, charge: Array, plan: FramePlan) -> Array:
+        """Independent variance in electrons squared on charge_grid before IPC."""
+        self._check_charge(charge)
+        photo = jnp.where(jnp.isfinite(charge) & (charge < 0), 0.0, charge)
+        total = photo + self.dark_charge(plan)
+        return total * self._window(self.hardware.excess_noise_factor_sq, self._reach)
 
     @override
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
@@ -218,35 +335,36 @@ class IntegratingDetector(AbstractDetector):
         The dark and read terms remain. A recorded pixel with zero total
         variance makes the Gaussian score invalid. In a faint dark hole,
         hold the noise at the last accepted fit while scoring trial means.
-        Refresh it after accepting a step.
+        Refresh it after accepting a step. Supply the entire charge_grid
+        even for a window. With coupling the independent variances live
+        on different grids and GridNoise cannot represent the covariance.
+        Use charge_variance and read_variance for the independent terms.
         """
-        h = self.hardware
-        if h.ipc is not None:
+        before = self.charge_variance(charge, plan)
+        if self.hardware.ipc is not None:
             raise ValueError("coupled charge requires a full covariance likelihood")
-        require_float64("photocharge", charge)
-        if charge.shape != self.grid.shape:
-            raise ValueError("expected charge on the detector grid")
-        photo = jnp.where(jnp.isfinite(charge) & (charge < 0), 0.0, charge)
-        before = (photo + self.dark_charge(plan)) * h.excess_noise_factor_sq
         return GridNoise(before, self.read_variance(plan))
 
     @override
     def pull_back(self, weights: Array) -> tuple[Array, Array, Array]:
         """Pull one native aperture back to the independent noise sources.
 
-        Each result has rows (mean, variance). Contract the light rows with
+        Each result has rows (mean, variance) on cells(), charge_grid and
+        grid, respectively. Contract the light rows with
         the density, the charge rows with dark_charge(plan) and the read
         rows with offset_e and read_variance(plan), respectively.
         The first two variance rows include the excess noise factor squared.
         This linear variance calculation assumes nonnegative photocharge.
         """
         h = self.hardware
-        if weights.shape != h.shape:
+        if weights.shape != self.grid.shape:
             raise ValueError("weights must match the native grid")
         w = as_float_leaf(weights)
         require_float64("aperture weights", w)
-        u = w if h.ipc is None else jax.linear_transpose(h.ipc.couple, w)(w)[0]
-        charge = jnp.stack((u, h.excess_noise_factor_sq * u**2))
+        layout = jax.ShapeDtypeStruct(self.charge_grid.shape, w.dtype)
+        (u,) = jax.linear_transpose(self._record, layout)(w)
+        excess = self._window(h.excess_noise_factor_sq, self._reach)
+        charge = jnp.stack((u, excess * u**2))
         read = jnp.stack((w, w**2))
         # The operator is identical for every allowed cutoff. Its transpose
         # acts on the entire strictly sub-Nyquist space.

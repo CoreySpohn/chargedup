@@ -15,10 +15,11 @@ from jax.test_util import check_grads
 from optixstuff import Band, FramePlan, Rates
 from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, Image
 from priorities import INVALID_VARIANCE, Gaussian, SetLaw
+from scipy.special import sici
 
 from chargedup import ChargeResponse, InterpixelCapacitance, RampReadout
 from chargedup import IntegratingDetector as Hardware
-from chargedup.integration import INCOMPLETE_DENSITY, IntegratingDetector
+from chargedup.integration import IntegratingDetector
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires float64")
 
@@ -26,7 +27,7 @@ PIXEL = 0.125  # arcsec
 SHAPE = (4, 5)
 
 
-def _detector(shape=SHAPE, *, offset_e=0.0, **effects):
+def _detector(shape=SHAPE, *, offset_e=0.0, oversample=2, **effects):
     defaults = dict(
         response=ChargeResponse(1.5, max_sigma_um=2.0),
         pixel_pitch_um=(10.0, 15.0),
@@ -41,7 +42,7 @@ def _detector(shape=SHAPE, *, offset_e=0.0, **effects):
     )
     return IntegratingDetector(
         Hardware(pixel_scale_arcsec=PIXEL, shape=shape, **(defaults | effects)),
-        2,
+        oversample,
         offset_e=offset_e,
     )
 
@@ -57,12 +58,13 @@ def _close(actual, expected, n=64):
 def test_spot_integral_and_flux():
     """Fails if the pixel box, half-cell phase, area or diffusion is omitted.
 
-    A cos^28 spot has 14 harmonics per axis. Integrate their primitives
+    At four samples per pixel the six-pixel taper acts in the faint
+    wings. A cos^28 spot has 14 harmonics per axis. Integrate their primitives
     at the box edges with exact Gaussian damping. Allow 128 peak ulps for
     the powers, trigonometry and FFT. The cropped tail must be below 1e-8
     of total flux at every shift (the accuracy required of the integral).
     """
-    detector = _detector((15, 17), flat=None)
+    detector = _detector((15, 17), flat=None, oversample=4)
     grid = detector.cells()
     x, y = grid.coordinates()
     shifts = jnp.array([[0.0, 0.0], [0.21, -0.39], [-0.47, 0.13]])
@@ -99,6 +101,43 @@ def test_spot_integral_and_flux():
 
 
 @vv.case("detector-pixel-scale", "code-verification")
+@pytest.mark.parametrize(
+    ("samples", "cutoff", "limit"), [(1, 0.25, 2e-4), (2, 0.5, 2e-6), (3, 1.0, 1e-6)]
+)
+def test_sinc_spot(samples, cutoff, limit):
+    """Fails if an edge source wraps to the opposite side of the image.
+
+    Compare every pixel with the sine-integral primitive. Bounds in units
+    of the centered peak cover the measured finite-field error at each
+    sampling. Without a guard the error reaches percent levels. At two
+    samples require 1e-8 in the interior for three subpixel phases.
+    """
+    d = IntegratingDetector(Hardware(pixel_scale_arcsec=PIXEL, shape=(32, 32)), samples)
+    grid = d.cells()
+    x, y = grid.coordinates()
+    centers = np.array([-0.47, 0.0, 0.2, 16.0, 16.5])
+    spots = (
+        jnp.sinc(cutoff * (x / PIXEL - centers[:, None, None]))
+        * jnp.sinc(cutoff * (y / PIXEL + 0.3))
+    ) ** 2
+    light = Image(spots / PIXEL**2, 0, grid, ("source",), "density", cutoff / PIXEL)
+    result = eqx.filter_jit(IntegratingDetector.gather)(d, light)
+
+    def integral(center):
+        u = cutoff * (np.arange(-16, 17) - np.asarray(center)[..., None])
+        return np.diff(sici(2 * np.pi * u)[0] / np.pi - u * np.sinc(u) ** 2) / cutoff
+
+    expected = integral(-0.3)[:, None] * integral(centers)[:, None, :]
+    np.testing.assert_allclose(
+        result.data, expected, atol=limit * expected.max(), rtol=0
+    )
+    if samples == 2:
+        np.testing.assert_allclose(
+            result.data[:3], expected[:3], atol=1e-8 * expected.max(), rtol=0
+        )
+
+
+@vv.case("detector-pixel-scale", "code-verification")
 def test_sampling_and_status():
     """Fails if a total or aliased density is integrated, or bits cross axes.
 
@@ -108,15 +147,20 @@ def test_sampling_and_status():
     d = _detector(ipc=InterpixelCapacitance([[0.2, 0, 0.1]]))
     assert d.margin_px == 2
     grid = d.cells()
-    data = jnp.ones((3, *grid.shape)).at[0, 2, 3].set(jnp.nan)
+    # A lost subpixel five native pixels before the first row and column
+    # reaches exactly the first two rows and columns (two plus four).
+    start = (grid.shape[0] - 2 * SHAPE[0]) // 2
+    i = start - 10
+    data = jnp.ones((3, *grid.shape)).at[0, i, i + 1].set(jnp.nan)
     words = jnp.zeros_like(data, dtype=jnp.int32)
-    words = words.at[0, 2, 3].set(PIXEL_UNKNOWN).at[1, 8, 8].set(SOURCE_LEFT_OUT)
-    words = words.at[2, 2, 3].set(PIXEL_UNKNOWN)
+    words = words.at[0, i, i + 1].set(PIXEL_UNKNOWN)
+    words = words.at[1, start, start].set(SOURCE_LEFT_OUT)
+    words = words.at[2, i, i + 1].set(PIXEL_UNKNOWN)
     light = Image(data, words, grid, ("node",), "density", 6.0)
-    expected = np.full((3, *SHAPE), INCOMPLETE_DENSITY, dtype=np.int32)
-    expected[0, :2, :2] |= PIXEL_UNKNOWN | NONFINITE
+    expected = np.zeros((3, *SHAPE), dtype=np.int32)
+    expected[0, :2, :2] = PIXEL_UNKNOWN | NONFINITE
     expected[1] = SOURCE_LEFT_OUT
-    expected[2, :2, :2] |= PIXEL_UNKNOWN
+    expected[2, :2, :2] = PIXEL_UNKNOWN
     for frame in (d.gather(light), eqx.filter_jit(d.gather)(light)):
         np.testing.assert_array_equal(frame.status, expected)
         assert frame.axes == ("node",)
@@ -189,6 +233,75 @@ def test_weighted_moments():
         expected = np.array([v @ mean, v @ covariance @ v])
         _close(moments(d, w), expected, 128)
         _close(result, expected, 128)
+
+
+@vv.case("detector-ipc", "code-verification")
+def test_window_charge_and_read():
+    """Fails if the crop removes neighbors or adds dark outside the array.
+
+    Compare a window touching the top edge to a full read cut afterward.
+    Nonuniform hardware maps distinguish the origin and the two grids.
+    Allow 128 peak ulps for the FFTs and contractions with signed weights.
+    """
+    pattern = jnp.arange(56.0).reshape(7, 8) / 56
+    full = _detector(
+        pattern.shape,
+        ipc=InterpixelCapacitance([[0, 0.1, 0], [0.02, 0, 0.04], [0, 0.05, 0]]),
+        dark_current_e_per_pixel_s=pattern,
+        read_noise_e_rms=1 + pattern,
+        excess_noise_factor_sq=1 + pattern,
+    )
+    plan = FramePlan(2.0, 3)
+    d = replace(full, origin_yx=(0, 2), shape=SHAPE)
+    grid = d.cells()
+    density = jnp.full(grid.shape, 10000.0 / PIXEL**2)
+    weights = jnp.sin(jnp.arange(20.0)).reshape(SHAPE)
+    light = Image(density, 0, grid, (), "density", 2.0)
+    charge = d.gather(light)
+    assert charge.grid == d.grid.padded(1)
+    assert (charge.grid.center_y, charge.grid.center_x) == (4.0, 2.5)
+    expected = 10000.0 * full.hardware.flat
+    crop = np.s_[:4, 2:7]
+    _close(charge.data, jnp.pad(expected[:5, 1:8], ((1, 0), (0, 0))))
+    _close(d.read_variance(plan), 3 * (1 + pattern[crop]) ** 2)
+    before = (expected + 6 * pattern + 1.2) * (1 + pattern)
+    _close(
+        d.charge_variance(charge.data, plan), jnp.pad(before[:5, 1:8], ((1, 0), (0, 0)))
+    )
+
+    def observe(camera, image, w):
+        photo = camera.gather(image).data
+        mean = camera.read_out(photo, plan)
+        optical, dark, read = camera.pull_back(w)
+        moments = (
+            (optical * image.data).sum((1, 2))
+            + (dark * camera.dark_charge(plan)).sum((1, 2))
+            + (read * jnp.stack((jnp.zeros_like(w), camera.read_variance(plan)))).sum(
+                (1, 2)
+            )
+        )
+        return mean, moments
+
+    # Put the aperture back on the full array for an independent variance.
+    mean = full.read_out(expected, plan)[crop]
+    w = jnp.zeros_like(pattern).at[crop].set(weights)
+    impulses = jnp.eye(56).reshape(56, *pattern.shape)
+    matrix = full.hardware.ipc.couple(impulses).reshape(56, 56)
+    u = (matrix @ w.ravel()).reshape(pattern.shape)
+    variance = (u**2 * before).sum() + (w**2 * 3 * (1 + pattern) ** 2).sum()
+    actual, moments = observe(d, light, weights)
+    _close(actual, mean)
+    _close(moments, jnp.stack(((mean * weights).sum(), variance)), 128)
+    mapped = eqx.filter_jit(jax.vmap(observe, (None, None, 0)))
+    reads, sums = mapped(d, light, jnp.stack((weights, -weights)))
+    _close(reads, jnp.stack((mean, mean)))
+    _close(sums, jnp.stack((moments, moments * jnp.array([-1, 1]))), 128)
+    with pytest.raises(ValueError, match="charge_grid"):
+        d.noise(mean, plan)
+    with pytest.raises(ValueError, match="covariance"):
+        d.noise(charge.data, plan)
+    with pytest.raises(ValueError, match="inside"):
+        replace(d, origin_yx=(4, 2))
 
 
 def _law(detector, plan, charges):
