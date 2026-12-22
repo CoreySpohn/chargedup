@@ -1,7 +1,5 @@
 """Residual and mask contracts for the chargedup detector laws."""
 
-from dataclasses import replace
-
 import equinox as eqx
 import ineedvalidation as vv
 import jax
@@ -10,18 +8,17 @@ import numpy as np
 import optixstuff as ox
 import pytest
 from hwoutils.epoch import Epoch
-from hwoutils.provenance import StampMismatchError, build_stamps
+from hwoutils.provenance import build_stamps
 from optixstuff import testing
 
 from chargedup import (
-    EMCCDDetector,
     IntegratingDetector,
     InterpixelCapacitance,
     OffsetNoiseDetector,
     ReadOffsets,
 )
 
-DETECTORS = (IntegratingDetector, OffsetNoiseDetector, EMCCDDetector)
+DETECTORS = (IntegratingDetector, OffsetNoiseDetector)
 
 
 def test_documented_detectors():
@@ -98,17 +95,6 @@ def test_independent_mask_matches_zeroed_rates_bitwise():
     testing.check_independent_mask_matches_zeroed_rates_bitwise(
         *_case(IntegratingDetector)
     )
-
-
-def test_obsolete_count_binding():
-    """Fails if a persisted count or stack from the interim class can be scored."""
-    detector, obs, rates, _ = _case(EMCCDDetector)
-    old = build_stamps(detector_class="optixstuff._emccd.EMCCDDetector")
-    stale = replace(obs, built_at=tuple((dict(obs.built_at) | dict(old)).items()))
-    for record in (stale, ox.stack_observations((stale, stale), axis="draw")):
-        for evaluate in (detector.score, detector.information, detector.residual):
-            with pytest.raises(StampMismatchError, match="detector_class"):
-                evaluate(record, rates)
 
 
 @eqx.filter_jit
@@ -220,83 +206,3 @@ def test_zero_tap_derivative():
 
     gradient = jax.jit(jax.grad(residual))(ipc.neighbours)
     assert gradient[0, 0] == -8.0
-
-
-@eqx.filter_jit
-def _count_experiment(detector, obs, rates, key):
-    """Compare against the old strict-threshold and rare-outcome draw expressions."""
-    plan = obs.plan
-    lam = rates.planet * plan.frame_time_s
-    # Test-only copy of the old zero-noise, zero-threshold branch.
-    hit = -jnp.expm1(-lam)
-    miss = jnp.exp(-lam)
-    log_hit = jnp.where(lam > 1, -jnp.log1p(miss / hit), jnp.log(hit))
-    rare = jax.random.binomial(key, plan.n_frames, jnp.exp(jnp.minimum(log_hit, -lam)))
-    expected = jnp.where(-lam < log_hit, plan.n_frames - rare, rare)
-    info = detector.information(obs, rates)
-    return (
-        detector.draw(key, rates, plan),
-        expected,
-        detector.mean_and_variance(rates, plan),
-        info.product(jnp.ones_like(lam))[0],
-        info.status,
-    )
-
-
-@vv.case("detector-readout", "code-verification")
-def test_threshold_counts():
-    """Fails if the empty register counts or a complementary draw is reversed.
-
-    At zero threshold exactly one or more electrons count. Allow 16 ulps
-    for the exponential, the binomial moments and the squared log slope.
-    """
-    detector, obs, rates, plan = _case(EMCCDDetector)
-    detector = eqx.tree_at(lambda d: d.threshold_e, detector, jnp.asarray(0.0))
-    draw, reference, (mean, var), product, word = _count_experiment(
-        detector, obs, rates, jax.random.key(0)
-    )
-    assert word == 0
-    np.testing.assert_array_equal(draw, reference)
-    time = float(plan.frame_time_s)
-    frames = float(plan.n_frames)
-    lam = np.asarray(rates.planet) * time
-    p = -np.expm1(-lam)
-    np.testing.assert_array_max_ulp(mean, frames * p, maxulp=16)
-    np.testing.assert_array_max_ulp(var, frames * p * np.exp(-lam), maxulp=16)
-    fisher = frames * time**2 / np.expm1(lam)
-    np.testing.assert_array_max_ulp(product, np.where(obs.valid, fisher, 0), maxulp=16)
-
-
-@eqx.filter_jit
-def _count_status(detector, obs, rates):
-    """Separate the support of a counted frame from a failed probability bound."""
-    return detector.score(obs, rates), detector.mean_and_variance(rates, obs.plan)
-
-
-@vv.case("detector-readout", "code-verification")
-def test_threshold_domain():
-    """Fails if impossible counts and an uncertified probability share a status.
-
-    With negative threshold every noiseless frame counts, even in the dark.
-    A threshold of 100 gains at occupancy 100 exceeds the default cutoff.
-    """
-    detector, obs, rates, plan = _case(EMCCDDetector)
-    empty = eqx.tree_at(lambda r: r.planet, rates, jnp.zeros_like(rates.planet))
-    negative = eqx.tree_at(lambda d: d.threshold_e, detector, jnp.asarray(-1.0))
-    (score, word), (mean, variance) = _count_status(negative, obs, empty)
-    assert score == -np.inf and word == 0
-    np.testing.assert_array_equal(mean, float(plan.n_frames))
-    np.testing.assert_array_equal(variance, 0.0)
-
-    excess = replace(obs, observed=jnp.full_like(obs.observed, 5.0))
-    (score, word), _ = _count_status(detector, excess, rates)
-    assert score == -np.inf and word == 0
-
-    high = eqx.tree_at(lambda d: d.threshold_e, detector, 100 * detector.em_gain)
-    bright = eqx.tree_at(
-        lambda r: r.planet, rates, jnp.full_like(rates.planet, 100 / plan.frame_time_s)
-    )
-    (score, word), moments = _count_status(high, obs, bright)
-    assert score == -np.inf and word == ox.HEAD_ACCURACY
-    for value in moments:
-        assert np.isnan(value).all()

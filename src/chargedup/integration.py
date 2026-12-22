@@ -652,18 +652,17 @@ class IntegratingDetector(AbstractPixelArray):
     @override
     def law(self, charge: Array, plan: FramePlan, status: ArrayLike) -> SetLaw:
         """Return the Gaussian law of one read, with the coupling of its pixels."""
-        shape = self.grid.shape
-        words = jnp.broadcast_to(as_status(status), shape) | self.status(charge, plan)
         noise = self.noise(charge, plan)
-        return SetLaw(
-            self.read_out(charge, plan)[None],
-            words[None],
-            GridNoise(noise.before[None], noise.after[None], noise.kernel),
-            None,
-            jnp.zeros((1, *shape, 0)),
-            Gaussian((), jnp.zeros(0), jnp.zeros((0, 0))),
-            ((),),
-        )
+        noise = GridNoise(noise.before[None], noise.after[None], noise.kernel)
+        return self._one_read(charge, plan, as_status(status), noise)
+
+    def _one_read(self, charge, plan, status, noise):
+        """Return the law of one read, with the noise of one frame."""
+        mean = self.read_out(charge, plan)
+        words = jnp.broadcast_to(status, mean.shape) | self.status(charge, plan)
+        slopes = jnp.zeros((1, *mean.shape, 0))
+        nothing = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+        return SetLaw(mean[None], words[None], noise, None, slopes, nothing, ((),))
 
     @override
     def draw(
@@ -678,13 +677,9 @@ class IntegratingDetector(AbstractPixelArray):
         The scatter of the arrivals is scaled to the variance that an electron has in
         the record, which holds the excess noise and the weights of a ramp.
         """
-        mean = self.read_out(charge, plan)
         if noise is not None:
-            nothing = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
-            slopes = jnp.zeros((1, *mean.shape, 0))
-            words = self.status(charge, plan)[None]
-            law = SetLaw(mean[None], words, noise, None, slopes, nothing, ((),))
-            return law.sample(key)[0]
+            return self._one_read(charge, plan, 0, noise).sample(key)[0]
+        mean = self.read_out(charge, plan)
         first, second = jax.random.split(key)
         electrons = self._collected(charge, plan)
         excess = jax.random.poisson(first, electrons) - electrons
