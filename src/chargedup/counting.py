@@ -26,7 +26,7 @@ from chargedup.integration import AbstractPixelArray
 from chargedup.readout import CoaddedReadout
 
 # Sums over up to 64 electrons, 48 nodes on each panel of the read noise. They reach the
-# accuracy from no light to 35 electrons in a frame, with thresholds up to one gain.
+# accuracy from 1e-12 to 35 electrons in a frame, with thresholds up to one gain.
 _ELECTRONS, _ORDER = 64, 48
 _ACCURACY = 1e-9  # tol: algorithm, relative error of both outcomes of a frame
 
