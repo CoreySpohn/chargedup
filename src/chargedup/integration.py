@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import require_float64
+from hwoutils.random import poisson
 from hwoutils.status import (
     INVALID_SETTING,
     NO_SLOPE,
@@ -682,9 +683,7 @@ class IntegratingDetector(AbstractPixelArray):
         mean = self.read_out(charge, plan)
         first, second = jax.random.split(key)
         electrons = self._collected(charge, plan)
-        # The default accepts draws in 32 bits: 32 percent too much scatter at 1e9.
-        arrived = jax.random.poisson(first, electrons, method="approximate")
-        excess = arrived - electrons
+        excess = poisson(first, electrons) - electrons
         excess = excess * jnp.sqrt(self._variance_per_electron(plan))
         late = jnp.sqrt(self.read_variance(plan)) * jax.random.normal(
             second, mean.shape

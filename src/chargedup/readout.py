@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
+from hwoutils.random import poisson
 from jax.typing import ArrayLike
 from jaxtyping import Array
 from optixstuff import (
@@ -504,13 +505,9 @@ class RampReadout(AbstractReadout):
         frame_time, count, _ = self._times(plan, rate)
         coefficients = jnp.asarray(self._coefficients()[0], dtype=rate.dtype)
         # Integrations are independent, so the increment of a frame summed over
-        # them is Poisson with their total mean. JAX's default float32
-        # rejection test distorts the variance at high counts.
-        increments = jax.random.poisson(
-            key,
-            (rate * frame_time * count)[None],
-            shape=coefficients.shape + rate.shape,
-            method="approximate",
+        # them is Poisson with their total mean.
+        increments = poisson(
+            key, (rate * frame_time * count)[None], coefficients.shape + rate.shape
         ).astype(rate.dtype)
         weights = coefficients.reshape(coefficients.shape + (1,) * rate.ndim)
         return self.effective_frames * jnp.sum(weights * increments, axis=0)
