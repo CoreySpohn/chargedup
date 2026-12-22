@@ -21,6 +21,7 @@ dependencies = [
     "numpy>=2.2",
     "hwoutils>=3.0.0",
     "optixstuff>=8.0.0",
+    "priorities",
     "jax>=0.12.1",
     "jaxlib>=0.12.1",
     "jaxtyping>=0.3.3",
