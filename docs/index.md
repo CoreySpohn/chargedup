@@ -11,10 +11,9 @@ field, gain and readout, built on the `AbstractDetector` contract from optixstuf
   marginal variances. Simulated draws include correlations between neighbors.
 - `OffsetNoiseDetector` returns a single band in electrons per second. It uses
   a recorded ramp plan and a joint Gaussian law for shared read offsets.
-- `EMCCDDetector` counts frames in which the amplified signal plus read noise
-  strictly exceeds the output threshold. Counts require float64. Bind each
-  constant-illumination segment separately. Rebind observations created with
-  an earlier detector class before scoring them with `chargedup.EMCCDDetector`.
+- `chargedup.counting.CountingDetector` counts frames in which the amplified signal
+  plus read noise strictly exceeds the output threshold. Counts require float64, and
+  the light must not change between the frames of a plan.
 
 ## Pixel rates and masks
 

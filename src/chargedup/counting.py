@@ -178,30 +178,19 @@ class CountingDetector(AbstractPixelArray):
     ``law`` its binomial law. The light must not change between the frames of a plan.
     Add all light of a pixel before it is counted.
 
-    A Gaussian with that mean and variance is an approximation, and its error depends
-    on the use. In fits of one flux to 25 equal pixels with the variance held at the
-    truth, the scatter was as quoted for 0.15 to 72 counts per pixel. At 0.15 counts it
-    was 1.10 of that quoted with a variance refreshed from the same data, and 3.4 with
-    the variance of the trial, which still gave 1.06 at 7. A threshold of five standard
-    deviations needs ``law`` below about 1,000 counts in the sum: it is passed 30 times
-    too often at 10 counts, 5 times at 100 and 1.7 times at 1,000 (at 0.05 counts per
-    frame).
+    A Gaussian with that mean and variance is an approximation. In a fit hold the
+    variance at a model of the light: taken from the same data or from the trial it
+    makes the errors too small at a few counts per pixel. A threshold of five standard
+    deviations needs ``law`` below about 1,000 counts in the sum.
 
     The mean bends where a frame often holds two electrons. ``pull_back`` follows its
     tangent at the given charge, which should hold all the light but the planet's. The
     signal of a planet with ``x`` electrons per frame is then too large by a fraction of
     up to about ``x / 2``.
 
-    Four effects of real hardware are left out. Sizes are for a gain of 1,000, a
-    threshold of 300 and a read noise of 60 output electrons, at 0.1 electrons per
-    frame, in standard deviations of the count of 10,000 frames:
-
-    - A register has a finite number of stages: 604 of them count up to 0.6 percent
-      more, here 0.16 standard deviations.
-    - Charge is lost on its way to the register: losing 8 percent lowers it by 2.2.
-    - Cosmic rays leave long tails: losing 1 percent of the frames lowers it by 0.3.
-    - Charge is born inside the register: 0.001 electrons per frame raise it by 0.05,
-      and the rate that one published simulator uses by 8.5.
+    Left out are the charge that is lost on its way to the register, the charge that is
+    born inside it, the frames that cosmic rays spoil and the finite number of stages.
+    The first two are the largest.
 
     Attributes:
         em_gain: Mean output electrons per electron, a scalar.
