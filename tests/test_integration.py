@@ -17,7 +17,7 @@ from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, Image
 from priorities import INVALID_VARIANCE, Gaussian, SetLaw
 from scipy.special import sici
 
-from chargedup import ChargeResponse, InterpixelCapacitance, RampReadout
+from chargedup import ChargeResponse, InterpixelCapacitance
 from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
 
@@ -184,12 +184,6 @@ def test_sampling_and_status():
         _detector(offset_e=jnp.zeros((2, 3)))
     with pytest.raises(ValueError, match="pose"):
         _detector(registration_mas=(1.0, 0.0))
-    with pytest.raises(ValueError, match="CoaddedReadout"):
-        _detector(
-            readout=RampReadout(3),
-            excess_noise_factor_sq=1.0,
-            clock_induced_charge_e_per_pixel_frame=0.0,
-        )
 
 
 @vv.case("detector-ipc", "code-verification")
@@ -218,13 +212,11 @@ def test_weighted_moments():
     _close(d.read_out(charge, plan).ravel(), mean)
 
     def moments(detector, w):
-        light, added, read = detector.pull_back(w)
+        light, added, read = detector.pull_back(w, charge, plan)
         return (
             (light * density).sum((1, 2))
             + (added * detector.dark_charge(plan)).sum((1, 2))
-            + (read * jnp.stack((detector.offset_e, detector.read_variance(plan)))).sum(
-                (1, 2)
-            )
+            + (read * detector.read_terms(charge, plan)).sum((1, 2))
         )
 
     mapped = eqx.filter_jit(jax.vmap(moments, (None, 0)))(d, weights)
@@ -272,13 +264,11 @@ def test_window_charge_and_read():
     def observe(camera, image, w):
         photo = camera.gather(image).data
         mean = camera.read_out(photo, plan)
-        optical, dark, read = camera.pull_back(w)
+        optical, dark, read = camera.pull_back(w, photo, plan)
         moments = (
             (optical * image.data).sum((1, 2))
             + (dark * camera.dark_charge(plan)).sum((1, 2))
-            + (read * jnp.stack((jnp.zeros_like(w), camera.read_variance(plan)))).sum(
-                (1, 2)
-            )
+            + (read * camera.read_terms(photo, plan)).sum((1, 2))
         )
         return mean, moments
 

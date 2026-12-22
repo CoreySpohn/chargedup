@@ -1,0 +1,274 @@
+"""Fitted ramps against single electrons and a dense least-squares fit."""
+
+import equinox as eqx
+import ineedvalidation as vv
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.test_util import check_grads
+from optixstuff import FramePlan
+from optixstuff.light import Image
+from priorities import Gaussian, SetLaw
+from priorities.testing import KS_SCALE, check_law, check_shifts
+from scipy.stats import norm
+
+from chargedup import IntegratingDetector as Hardware
+from chargedup import InterpixelCapacitance, RampReadout
+from chargedup.integration import IntegratingDetector
+from chargedup.readout import FlaggedPlan
+
+pytestmark = pytest.mark.float64_only(reason="sampled light requires float64")
+
+PIXEL = 0.125  # arcsec
+FRAME_S = 2.0
+PATTERN = (5, 2, 1)  # groups, frames in each, frames dropped between them
+FRAMES = 14
+RAMPS = 2
+
+
+def _detector(shape, *, pattern=PATTERN, shot_to_read=0.0, read=8.0, **effects):
+    readout = RampReadout(*pattern, shot_to_read)
+    settings = dict(read_noise_e_rms=read, readout=readout) | effects
+    hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=shape, **settings)
+    return IntegratingDetector(hardware)
+
+
+def _dense(pattern, rate, read, shot_to_read, bad=None, jump=None):
+    """One slope over all ramps by generalized least squares, from the reads up.
+
+    The covariance of the reads is that of a running sum of Poisson electrons plus the
+    read noise. A jump adds a column that steps up there, and each ramp has its own
+    level. Returns the row that turns the frames of all ramps into the reported
+    electrons, and the variance at the rate and read noise given.
+    """
+    groups, averaged, drops = pattern
+    step, frames = averaged + drops, (groups - 1) * (averaged + drops) + averaged
+    ramps = 1 if bad is None else len(bad)
+    average = np.zeros((groups, frames))
+    for g in range(groups):
+        average[g, g * step : g * step + averaged] = 1 / averaged
+    time = np.arange(1.0, frames + 1)
+    running = np.minimum.outer(time, time)
+    rows, columns = np.kron(np.eye(ramps), average), [np.tile(average @ time, ramps)]
+    for r in range(ramps):
+        level = np.zeros((ramps, groups))
+        level[r] = 1
+        columns.append(level.ravel())
+        for g in np.flatnonzero(jump[r, 1:]) + 1 if jump is not None else ():
+            columns.append(np.where(np.arange(groups) >= g, level, 0).ravel())
+    use = np.ones(ramps * groups, bool) if bad is None else ~bad.ravel()
+
+    def covariance(rate, variance):
+        frames_only = np.kron(np.eye(ramps), rate * running + variance * np.eye(frames))
+        return rows @ frames_only @ rows.T
+
+    design = np.stack(columns, 1)[use]
+    white = np.linalg.inv(
+        np.linalg.cholesky(covariance(shot_to_read, 1.0)[use][:, use])
+    )
+    slope = np.linalg.pinv(white @ design)[0] @ white
+    reported = (groups - 1) * step * ramps * slope
+    matrix = covariance(rate, read**2)[use][:, use]
+    return reported @ rows[use], reported @ matrix @ reported
+
+
+@vv.case("detector-ramp", "code-verification")
+def test_single_electrons():
+    """Fails if electrons, coupling or read noise enter the reads in another order.
+
+    Seed 0, 1,500 exposures of two ramps on 20 coupled pixels, five for each rate from
+    0.01 to 10 electrons per frame. Every electron has an arrival time, every frame its
+    own read noise, and each ramp a straight-line fit. The pixels follow the normal
+    law to the Kolmogorov distance of 1e-6 per rate (0.031). Means and variances, also
+    those of two signed sums, lie within five standard errors.
+    """
+    rng = np.random.default_rng(0)
+    rates = np.repeat([0.01, 0.1, 1.0, 10.0], 5).reshape(4, 5)
+    kernel = [[0.02, 0.0, 0.01]]
+    dark, offset = 0.004, 3.0
+    detector = _detector(
+        (4, 5),
+        dark_current_e_per_pixel_s=dark / FRAME_S,
+        flat=rates / rates.mean(),
+        ipc=InterpixelCapacitance(kernel),
+    )
+    detector = eqx.tree_at(lambda d: d.offset_e, detector, jnp.asarray(offset))
+    plan = FramePlan(FRAMES * FRAME_S, RAMPS)
+
+    lead = (1500, RAMPS, 4, 5)
+    arrived = rng.poisson((rates + dark) * FRAMES, lead)
+    owner = np.repeat(np.arange(arrived.size), arrived.ravel())
+    frame = rng.integers(0, FRAMES, owner.size)
+    reads = np.bincount(owner * FRAMES + frame, minlength=arrived.size * FRAMES)
+    reads = np.cumsum(reads.reshape(*lead, FRAMES), axis=-1).astype(float)
+    row = 0.97 * np.eye(5) + 0.02 * np.eye(5, k=1) + 0.01 * np.eye(5, k=-1)
+    reads = np.einsum("nrykf,kx->nryxf", reads, row) + rng.normal(0, 8, reads.shape)
+    groups = np.stack([reads[..., 3 * g : 3 * g + 2].mean(-1) for g in range(5)], -1)
+    slope = np.polyfit(np.arange(5), groups.reshape(-1, 5).T, 1)[0]
+    draws = 4 * slope.reshape(lead).sum(1) + offset
+
+    def moments(density, weights):
+        light = Image(density, 0, detector.cells(), (), "density", 2.0)
+        charge = detector.gather(light).data
+        rows = detector.pull_back(weights, charge, plan)
+        terms = density, detector.dark_charge(plan), detector.read_terms(charge, plan)
+        total = sum((a * b).sum((1, 2)) for a, b in zip(rows, terms, strict=True))
+        spread = detector.hardware.ipc.couple_variance(
+            detector.charge_variance(charge, plan)
+        )
+        spread = spread + detector.read_variance(plan)
+        return total, detector.read_out(charge, plan), spread
+
+    level = rates.mean() * FRAMES * RAMPS / PIXEL**2
+    density = jnp.full(detector.cells().shape, level)
+    weights = jnp.sin(jnp.arange(40.0)).reshape(2, 4, 5)
+    totals, mean, variance = eqx.filter_jit(jax.vmap(moments, (None, 0)))(
+        density, weights
+    )
+    np.testing.assert_allclose(moments(density, weights[0])[0], totals[0], rtol=1e-12)
+    for sample, expected, spread in (
+        (draws, mean[0], variance[0]),
+        (np.einsum("nyx,wyx->nw", draws, weights), totals[:, 0], totals[:, 1]),
+    ):
+        n = len(sample)
+        assert np.all(abs(sample.mean(0) - expected) < 5 * np.sqrt(spread / n))
+        np.testing.assert_allclose(sample.var(0), spread, rtol=5 * np.sqrt(2 / n))
+    unit = norm.cdf((draws - mean[0]) / np.sqrt(variance[0])).transpose(1, 0, 2)
+    unit = np.sort(unit.reshape(4, -1), axis=1)
+    n = unit.shape[1]
+    assert np.all(abs(unit - (np.arange(n) + 0.5) / n) < KS_SCALE / np.sqrt(n))
+
+
+@vv.case("detector-ramp", "code-verification")
+@pytest.mark.parametrize("shot_to_read", [0.0, 0.7])
+@pytest.mark.parametrize("pattern", [(5, 2, 1), (6, 1, 0), (3, 4, 2)])
+def test_generalized_least_squares(pattern, shot_to_read):
+    """Fails if a weight or a variance leaves the dense fit of the reads.
+
+    Six pixels hold no flag, a jump, a saturated end, both, two jumps in one ramp and
+    a ramp that is lost. Mean and variance agree to 1e-10 with a fit that knows
+    nothing of differences between groups. Weights at the true ratio also reach the
+    smallest variance that any unbiased fit has.
+    """
+    groups = pattern[0]
+    bad, jump = np.zeros((2, RAMPS, groups, 1, 6), bool)
+    jump[0, 1, 0, 1] = jump[1, 2, 0, 3] = True
+    jump[0, [1, 2], 0, 4] = True
+    bad[1, 2:, 0, 2] = bad[0, 2:, 0, 3] = bad[0, :, 0, 5] = True
+    detector = _detector((1, 6), pattern=pattern, shot_to_read=shot_to_read, read=3.0)
+    readout = detector.hardware.readout
+    frames = readout.frames_per_ramp
+    flagged = FlaggedPlan(frames * FRAME_S, bad, jump)
+    rate = 0.7 * 9
+    charge = jnp.full((1, 6), rate * frames * RAMPS)
+    noise = eqx.filter_jit(detector.noise)(charge, flagged)
+    mean = detector.read_out(charge, flagged)
+    # Light that varies from frame to frame, with nothing to cancel by symmetry.
+    trend = rate * (1 + np.sin(np.arange(1.0, RAMPS * frames + 1))).reshape(RAMPS, -1)
+    rows = readout.interval_weights(flagged) * trend[:, :, None, None]
+    averaged = rows.sum((1, 2))
+    changed = detector.read_out(averaged[0], flagged)
+    spread = detector.noise(averaged[1], flagged).before
+    best = []
+    for i in range(6):
+        flags = bad[:, :, 0, i], jump[:, :, 0, i]
+        row, variance = _dense(pattern, rate, 3.0, shot_to_read, *flags)
+        best.append(_dense(pattern, rate, 3.0, 0.7, *flags)[1])
+        np.testing.assert_allclose(noise.variance[0, i], variance, rtol=1e-10)
+        reads = np.cumsum(np.full_like(trend, rate), axis=1).ravel()
+        np.testing.assert_allclose(mean[0, i], row @ reads, rtol=1e-10)
+        light = np.cumsum(trend, axis=1).ravel()
+        np.testing.assert_allclose(changed[0, i], row @ light, rtol=1e-10)
+        # The weight of an increment is the sum of those of the frames after it.
+        c = np.cumsum(row.reshape(RAMPS, -1)[:, ::-1], axis=1)[:, ::-1]
+        np.testing.assert_allclose(spread[0, i], (c**2 * trend).sum(), rtol=1e-10)
+    np.testing.assert_array_less(np.array(best) * (1 - 1e-9), noise.variance[0])
+    plain = FramePlan(frames * FRAME_S, RAMPS)
+    np.testing.assert_allclose(mean[0], detector.read_out(charge, plan=plain)[0])
+    np.testing.assert_allclose(
+        noise.variance[0, 0], detector.noise(charge, plain).variance[0, 0], rtol=1e-12
+    )
+
+
+@vv.case("detector-ramp", "code-verification")
+def test_steady_drift():
+    """Fails if the weights are uneven in time without flags, or stay even with them.
+
+    A linear change gives the flux halfway between the first and the last read, exactly.
+    A jump in the first ramp breaks that. A pixel without a difference has no slope.
+    """
+    readout = RampReadout(*PATTERN, 0.4)
+    time = np.arange(1.0, FRAMES + 1)
+    drift = np.tile(1 + 0.02 * time, (RAMPS, 1))[:, :, None, None]
+    even = readout.interval_weights(FramePlan(1.0, RAMPS))
+    assert even.shape == (2, 1, FRAMES, 1, 1)
+    # An increment belongs to the time between two reads, half a frame before its own.
+    middle = 1 + 0.02 * (1 + FRAMES + 1) / 2
+    np.testing.assert_allclose((even[0] * drift).sum((0, 1)), middle * FRAMES * RAMPS)
+
+    bad, jump = np.zeros((2, RAMPS, 5, 1, 2), bool)
+    jump[0, 1, 0, 0] = True
+    bad[:, 1:, 0, 1] = True
+    plan = FlaggedPlan(FRAMES * FRAME_S, bad, jump)
+    shares = readout.interval_weights(plan)[0] * drift
+    assert abs(shares.sum((0, 1))[0, 0] / (middle * FRAMES * RAMPS) - 1) > 1e-3
+    assert jnp.isnan(_detector((1, 2)).noise(jnp.ones((1, 2)), plan).variance[0, 1])
+    with pytest.raises(ValueError, match="flags"):
+        _detector((2, 2)).read_out(jnp.ones((2, 2)), plan)
+    coupled = _detector((1, 2), ipc=InterpixelCapacitance([[0.1, 0, 0.1]]))
+    with pytest.raises(ValueError, match="flagged"):
+        coupled.charge_variance(jnp.ones((1, 2)), plan)
+    with pytest.raises(ValueError, match="flags"):
+        FlaggedPlan(1.0, bad.astype(int), jump)
+
+
+@vv.case("detector-gradient", "code-verification")
+def test_law_and_derivatives():
+    """Fails if the record of flagged ramps is drawn or scored with other moments.
+
+    Six pixels of one exposure, two of them with flags. Then the score of fixed
+    data is differentiated in light, dark current, read noise and offset, by central
+    differences with a step of 1e-4.
+    """
+    bad, jump = np.zeros((2, RAMPS, 5, 2, 3), bool)
+    jump[0, 2, 0, 1] = bad[1, 3:, 1, 0] = True
+    plan = FlaggedPlan(FRAMES * FRAME_S, bad, jump)
+    pattern = jnp.arange(1.0, 7.0).reshape(2, 3)
+
+    def law(parameters):
+        level, dark, read, offset = parameters
+        detector = eqx.tree_at(
+            lambda d: (
+                d.hardware.dark_current_e_per_pixel_s,
+                d.hardware.read_noise_e_rms,
+                d.offset_e,
+            ),
+            _detector((2, 3)),
+            (dark, read, offset),
+        )
+        charge = 10 * level * pattern
+        noise = detector.noise(charge, plan)
+        return SetLaw(
+            detector.read_out(charge, plan)[None],
+            jnp.zeros((1, 2, 3), jnp.int32),
+            jax.tree.map(lambda x: x[None], noise),
+            None,
+            jnp.zeros((1, 2, 3, 0)),
+            Gaussian((), jnp.zeros(0), jnp.zeros((0, 0))),
+            ((),),
+        )
+
+    points = jnp.array([[1.0, 0.5, 2.0, 0.3], [2.0, 0.1, 3.0, -1.0]])
+    built = law(points[0])
+    moments = lambda a: (a.mean, a.noise.before)  # noqa: E731
+    check_law(built, jax.random.key(0), where=moments, n_draws=4000)
+    check_shifts(built, jax.random.key(0), n_draws=4000)
+
+    def score(parameters):
+        return law(parameters).log_prob(8 * pattern[None])
+
+    check_grads(jax.jit(score), (points[0],), order=1, eps=1e-4, atol=1e-5, rtol=1e-6)
+    slopes = eqx.filter_jit(jax.vmap(jax.grad(score)))(points)
+    assert jnp.all(slopes != 0)
+    np.testing.assert_allclose(slopes[0], jax.grad(score)(points[0]), rtol=1e-11)

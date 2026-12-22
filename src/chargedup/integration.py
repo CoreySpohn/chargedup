@@ -21,10 +21,10 @@ from jax import Array
 from optixstuff import FramePlan, Measure, PixelGrid
 from optixstuff import Image as SampledImage
 from optixstuff.light import Image
-from priorities import GridNoise
+from priorities import AbstractLaw, GridNoise
 
 from chargedup.detector import IntegratingDetector as Hardware
-from chargedup.readout import CoaddedReadout
+from chargedup.readout import CoaddedReadout, FlaggedPlan, RampReadout
 from chargedup.response import ChargeResponse, sample_pixels
 
 _GUARD_PX = 6
@@ -55,15 +55,55 @@ class AbstractDetector(eqx.Module):
 
     @abstractmethod
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
-        """Return noise for one read. Map over exposures for a set of frames."""
+        """Return the variance of one read. Map over exposures for a set of frames.
+
+        It is the variance of the record for every detector. It is the whole law
+        only where ``law`` returns None.
+        """
+
+    def law(self, charge: Array, plan: FramePlan, status: Array) -> AbstractLaw | None:
+        """Return the law of one read where a Gaussian is not the model.
+
+        None says that read_out and noise are the law. Shared unknowns can then be
+        integrated out. A law returned here holds at fixed unknowns: a drift, a
+        calibration or a star image is a free value of the fit, scored by its own
+        prior, and enters through charge.
+
+        Args:
+            charge: Gathered charge on the grid of ``gather``.
+            plan: Schedule of the read.
+            status: Status words of the prediction, which broadcast to grid.
+        """
+        return None
 
     @abstractmethod
-    def pull_back(self, weights: Array) -> tuple[Array, Array, Array]:
-        """Return mean and variance weights on light, charge and read."""
+    def dark_charge(self, plan: FramePlan) -> Array:
+        """Return electrons per pixel that are not light, on the grid of gather."""
+
+    @abstractmethod
+    def read_terms(self, charge: Array, plan: FramePlan) -> Array:
+        """Return the mean and variance, (2, *grid.shape), that charge does not carry.
+
+        For a record that is not linear in the charge these are the values at zero
+        charge of the tangents at the given charge.
+        """
+
+    @abstractmethod
+    def pull_back(
+        self, weights: Array, charge: Array, plan: FramePlan
+    ) -> tuple[Array, Array, Array]:
+        """Return weights on light, charge and read for one weighted sum of a record.
+
+        Each result has rows (mean, variance). Contract the light rows with the
+        density on cells(), the charge rows with dark_charge(plan) and the read rows
+        with read_terms(charge, plan). The sum of the three is the mean and the
+        variance of the weighted sum. It is exact at the given charge, and at every
+        charge for a detector that is linear.
+        """
 
 
-class IntegratingDetector(AbstractDetector):
-    """Integrating hardware with a fixed number of samples per pixel side.
+class AbstractPixelArray(AbstractDetector):
+    """The part that every array shares: which pixels, and how they collect light.
 
     By default grid covers the hardware array. For a window, set shape
     and the zero-based origin_yx of its first pixel in the array. The
@@ -74,9 +114,13 @@ class IntegratingDetector(AbstractDetector):
     A bad read belongs in the data status. A hot pixel can also contaminate
     its neighbors through coupling. The data owner must mark those reads too.
 
-    The detector adds the scalar or recorded pixel map offset_e once after
-    coupling. The caller accounts for read_time_s and overlaps_read when
-    scheduling frames and applies gain_e_per_dn when converting to counts.
+    The caller accounts for read_time_s and overlaps_read when scheduling frames.
+
+    Attributes:
+        hardware: Pixels, their response, and the electronics.
+        oversample: Light samples per pixel side.
+        origin_yx: First pixel of the window in the array.
+        shape: Shape of the window, or None for the whole array.
     """
 
     hardware: Hardware
@@ -93,20 +137,15 @@ class IntegratingDetector(AbstractDetector):
         kw_only=True,
         converter=lambda shape: None if shape is None else tuple(map(index, shape)),
     )
-    offset_e: Array = eqx.field(default=0.0, converter=as_float_leaf, kw_only=True)
 
     def __check_init__(self):
         """Reject hardware settings that would be ignored or misaligned."""
         h = self.hardware
-        require_float64("integrating detector", h, self.offset_e)
+        require_float64("detector", h)
         row, col = self.origin_yx
         ny, nx = self.grid.shape
         if row < 0 or col < 0 or row + ny > h.shape[0] or col + nx > h.shape[1]:
             raise ValueError("window must lie inside the hardware array")
-        if self.offset_e.shape not in ((), self.grid.shape):
-            raise ValueError("expected a scalar or recorded offset map")
-        if type(h.readout) is not CoaddedReadout:
-            raise ValueError("only CoaddedReadout is supported")
         if h.survival_fraction.ndim:
             raise ValueError("one detector needs a scalar survival fraction")
         if h.registration_mas is not None:
@@ -275,12 +314,19 @@ class IntegratingDetector(AbstractDetector):
         )
         return Image(charge, status, self.charge_grid, light.axes, "total")
 
-    @staticmethod
-    def _check_plan(plan: FramePlan):
+    def _check_plan(self, plan: FramePlan):
         if plan.frame_time_s.ndim or plan.n_frames.ndim:
             raise ValueError("one exposure needs scalar frame time and count")
+        if isinstance(plan, FlaggedPlan):
+            readout = self.hardware.readout
+            if type(readout) is not RampReadout or plan.kept.shape[1:] != (
+                readout.n_groups - 1,
+                *self.grid.shape,
+            ):
+                raise ValueError("flags need a ramp of their groups on the grid")
         require_float64("frame plan", plan)
 
+    @override
     def dark_charge(self, plan: FramePlan) -> Array:
         """Dark and clock-induced electrons per charge pixel before coupling."""
         h = self.hardware
@@ -289,19 +335,68 @@ class IntegratingDetector(AbstractDetector):
         cic = self._window(h.clock_induced_charge_e_per_pixel_frame, self._reach)
         return dark * plan.live_time_s + cic * plan.n_frames
 
-    def read_variance(self, plan: FramePlan) -> Array:
-        """Independent read variance in electrons squared per recorded pixel."""
-        h = self.hardware
-        self._check_plan(plan)
-        read = self._window(h.read_noise_e_rms, 0)
-        return h.readout.read_variance(plan, read, read)
-
     def _check_charge(self, charge):
         require_float64("photocharge", charge)
         if charge.shape != self.charge_grid.shape:
             raise ValueError(
                 "expected charge on charge_grid, including the coupling margin"
             )
+
+    def _pull_light(self, charge_rows):
+        """Weights on the density for weights (2, ny, nx) on the gathered charge."""
+        # The operator is identical for every allowed cutoff. Its transpose
+        # acts on the entire strictly sub-Nyquist space.
+        shape = jax.ShapeDtypeStruct((2, *self.cells().shape), charge_rows.dtype)
+
+        def integrate(x):
+            return self._integrate(x, ("moment",), math.nextafter(0.5, 0.0))
+
+        (light,) = jax.linear_transpose(integrate, shape)(charge_rows)
+        return light
+
+    def _check_weights(self, weights):
+        if weights.shape != self.grid.shape:
+            raise ValueError("weights must match the native grid")
+        w = as_float_leaf(weights)
+        require_float64("aperture weights", w)
+        return w
+
+
+class IntegratingDetector(AbstractPixelArray):
+    """An array whose record is linear in the charge, with Gaussian noise.
+
+    With a CoaddedReadout the record is the sum of the frames. With a RampReadout it
+    is the fitted slope of each ramp times the time that the fit spans, summed over the
+    ramps. A frame of the plan is then one ramp, from its reset to its last read, and
+    charge is what the pixel collects in all of that time.
+
+    The slope weights the light in time. The record of a source that changes during the
+    ramp is ``read_out`` of its charge averaged with ``RampReadout.interval_weights``,
+    and its variance is ``noise`` of the charge averaged with the second row there.
+
+    The caller applies gain_e_per_dn when converting to counts.
+
+    Attributes:
+        offset_e: Electronic offset, a scalar or a map of the recorded pixels, added
+            once after coupling.
+    """
+
+    offset_e: Array = eqx.field(default=0.0, converter=as_float_leaf, kw_only=True)
+
+    def __check_init__(self):
+        """Reject an offset or a readout that the record cannot carry."""
+        require_float64("detector offset", self.offset_e)
+        if self.offset_e.shape not in ((), self.grid.shape):
+            raise ValueError("expected a scalar or recorded offset map")
+        if type(self.hardware.readout) not in (CoaddedReadout, RampReadout):
+            raise ValueError("expected a CoaddedReadout or a RampReadout")
+
+    def read_variance(self, plan: FramePlan) -> Array:
+        """Independent read variance in electrons squared per recorded pixel."""
+        h = self.hardware
+        self._check_plan(plan)
+        read = self._window(h.read_noise_e_rms, 0)
+        return h.readout.read_variance(plan, read, read)
 
     def _record(self, total):
         ipc = self.hardware.ipc
@@ -319,14 +414,25 @@ class IntegratingDetector(AbstractDetector):
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
         """Couple gathered charge and dark electrons before cutting the window."""
         self._check_charge(charge)
-        return self._record(charge + self.dark_charge(plan)) + self.offset_e
+        reported = self.hardware.readout.effective_time_fraction
+        total = (charge + self.dark_charge(plan)) * reported
+        return self._record(total) + self.offset_e
 
     def charge_variance(self, charge: Array, plan: FramePlan) -> Array:
         """Independent variance in electrons squared on charge_grid before IPC."""
         self._check_charge(charge)
         photo = jnp.where(jnp.isfinite(charge) & (charge < 0), 0.0, charge)
         total = photo + self.dark_charge(plan)
-        return total * self._window(self.hardware.excess_noise_factor_sq, self._reach)
+        return total * self._variance_per_electron(plan)
+
+    def _variance_per_electron(self, plan):
+        """Variance of the record per collected electron, on charge_grid."""
+        h = self.hardware
+        if isinstance(plan, FlaggedPlan) and h.ipc is not None:
+            # Every recorded pixel then weights the charge of a neighbor in its own way.
+            raise ValueError("flagged ramps of coupled pixels have no single variance")
+        excess = self._window(h.excess_noise_factor_sq, self._reach)
+        return excess * h.readout.variance_per_electron(plan)
 
     @override
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
@@ -346,32 +452,26 @@ class IntegratingDetector(AbstractDetector):
         return GridNoise(before, self.read_variance(plan))
 
     @override
-    def pull_back(self, weights: Array) -> tuple[Array, Array, Array]:
+    def read_terms(self, charge: Array, plan: FramePlan) -> Array:
+        """The electronic offset and the read variance, whatever the charge."""
+        terms = (self.offset_e, self.read_variance(plan))
+        return jnp.stack([jnp.broadcast_to(term, self.grid.shape) for term in terms])
+
+    @override
+    def pull_back(
+        self, weights: Array, charge: Array, plan: FramePlan
+    ) -> tuple[Array, Array, Array]:
         """Pull one native aperture back to the independent noise sources.
 
-        Each result has rows (mean, variance) on cells(), charge_grid and
-        grid, respectively. Contract the light rows with
-        the density, the charge rows with dark_charge(plan) and the read
-        rows with offset_e and read_variance(plan), respectively.
+        The results are on cells(), charge_grid and grid. The record is linear, so they
+        do not depend on the charge. They depend on the plan only through its flags.
         The first two variance rows include the excess noise factor squared.
         This linear variance calculation assumes nonnegative photocharge.
         """
-        h = self.hardware
-        if weights.shape != self.grid.shape:
-            raise ValueError("weights must match the native grid")
-        w = as_float_leaf(weights)
-        require_float64("aperture weights", w)
+        w = self._check_weights(weights)
+        self._check_charge(charge)
         layout = jax.ShapeDtypeStruct(self.charge_grid.shape, w.dtype)
         (u,) = jax.linear_transpose(self._record, layout)(w)
-        excess = self._window(h.excess_noise_factor_sq, self._reach)
-        charge = jnp.stack((u, excess * u**2))
-        read = jnp.stack((w, w**2))
-        # The operator is identical for every allowed cutoff. Its transpose
-        # acts on the entire strictly sub-Nyquist space.
-        shape = jax.ShapeDtypeStruct((2, *self.cells().shape), w.dtype)
-
-        def integrate(x):
-            return self._integrate(x, ("moment",), math.nextafter(0.5, 0.0))
-
-        (light,) = jax.linear_transpose(integrate, shape)(charge)
-        return light, charge, read
+        reported = self.hardware.readout.effective_time_fraction
+        rows = jnp.stack((reported * u, self._variance_per_electron(plan) * u**2))
+        return self._pull_light(rows), rows, jnp.stack((w, w**2))

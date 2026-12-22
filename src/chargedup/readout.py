@@ -2,6 +2,7 @@
 
 import abc
 import functools
+import math
 from typing import ClassVar, override
 
 import equinox as eqx
@@ -9,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
+from jax.typing import ArrayLike
 from jaxtyping import Array
 from optixstuff import (
     FramePlan,
@@ -43,6 +45,16 @@ class AbstractReadout(eqx.Module):
     @property
     def effective_time_fraction(self) -> float:
         """Fraction of each integration represented by the output electrons."""
+        return 1.0
+
+    def variance_per_electron(self, plan: FramePlan) -> ArrayLike:
+        """Variance of the integrated electrons per collected electron, before gain.
+
+        Collected means in the whole live time of the plan, at a constant rate.
+
+        Args:
+            plan: Frame time and count.
+        """
         return 1.0
 
     @property
@@ -159,20 +171,47 @@ class CoaddedReadout(AbstractReadout):
         )
 
 
-@functools.cache
-def _ramp_weights(
-    n_groups: int, n_frames_per_group: int, n_drops: int
-) -> tuple[np.ndarray, float, float]:
-    """Frame coefficients of the uniform least-squares slope, in frame units.
+class FlaggedPlan(FramePlan):
+    """Ramps in which some groups are bad and some differences hold a jump.
 
-    A group averages ``n_frames_per_group`` consecutive frames; frame ``m`` holds
-    the cumulative charge ``N(m) = sum_{k <= m} dN_k`` of independent Poisson
-    increments ``dN_k`` (frame 0 is the reset). The group means are fitted by a
-    straight line with a free intercept, equal weights. The slope is
-    ``sum_g w_g y_g`` with ``w_g = (u_g - mean u) / sum (u - mean u)**2`` for the
-    mean frame index ``u_g`` of each group, so it is a fixed combination
-    ``sum_k c_k dN_k`` of the increments. That combination makes the covariance
-    between groups exact (a later group contains every earlier increment).
+    One plan holds the flags of one exposure, because the weights of its slopes follow
+    them. They belong to the data, so take them from the record and never from a trial.
+
+    Attributes:
+        kept: Which differences between a group and the next enter the slope,
+            shape ``(n_integrations, n_groups - 1, ny, nx)``.
+    """
+
+    kept: Array
+
+    def __init__(self, frame_time_s, bad, jump):
+        """Drop every difference that touches a bad group or crosses a jump.
+
+        Args:
+            frame_time_s: Seconds of one ramp, from its reset to its last read.
+            bad: Groups not to use, such as saturated ones, booleans of shape
+                ``(n_integrations, n_groups, ny, nx)``.
+            jump: Groups before which the charge jumped since the group before,
+                same shape. The first group has none before it.
+        """
+        bad, jump = jnp.asarray(bad), jnp.asarray(jump)
+        if bad.dtype != bool or jump.dtype != bool or bad.ndim != 4:
+            raise ValueError("flags must be booleans (integration, group, y, x)")
+        if bad.shape != jump.shape:
+            raise ValueError(f"flags differ in shape: {bad.shape} and {jump.shape}")
+        super().__init__(frame_time_s, len(bad))
+        self.kept = ~(bad[:, 1:] | bad[:, :-1] | jump[:, 1:])
+
+
+@functools.cache
+def _difference_response(
+    n_groups: int, n_frames_per_group: int, n_drops: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """What the differences between consecutive groups are made of.
+
+    A group averages consecutive frames. Frame ``m`` holds the sum of the independent
+    Poisson increments up to its own, so all increments between two groups enter their
+    difference in full, and those within a group in part.
 
     Args:
         n_groups: Number of groups in the ramp, at least two.
@@ -180,20 +219,53 @@ def _ramp_weights(
         n_drops: Frames skipped between groups.
 
     Returns:
+        Coefficients of the differences on the increments, ``(n_groups - 1, n_frames)``,
+        and on the unit read noise of the group means, ``(n_groups - 1, n_groups)``.
+    """
+    step = n_frames_per_group + n_drops
+    frames = np.zeros((n_groups, (n_groups - 1) * step + n_frames_per_group))
+    for group in range(n_groups):
+        frames[group, group * step : group * step + n_frames_per_group] = 1.0
+    frames /= n_frames_per_group
+    # An increment enters its own frame and every later one, those skipped included.
+    increments = np.cumsum(frames[:, ::-1], axis=1)[:, ::-1]
+    return (
+        np.diff(increments, axis=0),
+        np.diff(np.eye(n_groups), axis=0) / np.sqrt(n_frames_per_group),
+    )
+
+
+@functools.cache
+def _ramp_weights(
+    n_groups: int, n_frames_per_group: int, n_drops: int, shot_to_read: float
+) -> tuple[np.ndarray, float, float]:
+    """Frame coefficients of the uniform least-squares slope, in frame units.
+
+    A group averages ``n_frames_per_group`` consecutive frames; frame ``m`` holds
+    the cumulative charge ``N(m) = sum_{k <= m} dN_k`` of independent Poisson
+    increments ``dN_k`` (frame 0 is the reset). The group means are fitted by a
+    straight line with a free intercept. The slope is ``sum_g w_g y_g``, so it is a
+    fixed combination ``sum_k c_k dN_k`` of the increments. That combination makes the
+    covariance between groups exact (a later group contains every earlier increment).
+
+    Args:
+        n_groups: Number of groups in the ramp, at least two.
+        n_frames_per_group: Frames averaged into each group.
+        n_drops: Frames skipped between groups.
+        shot_to_read: Ratio of the variances at which the weights are the best ones.
+            At zero ``w_g = (u_g - mean u) / sum (u - mean u)**2`` for the mean frame
+            index ``u_g`` of each group.
+
+    Returns:
         ``c`` of shape ``(n_frames,)`` with ``sum c = 1``, ``sum c**2`` (the shot
         term, in 1 / frame) and ``sum w**2 / n_frames_per_group`` (the read term).
     """
-    nf, group_step = n_frames_per_group, n_frames_per_group + n_drops
-    n_total = (n_groups - 1) * group_step + nf
-    start = np.arange(n_groups) * group_step
-    u = start + (nf + 1) / 2.0
-    w = (u - u.mean()) / np.sum((u - u.mean()) ** 2)
-    # Index zero is the first frame after reset. Each increment contributes
-    # to its own read and all later reads, including across dropped frames.
-    frame_weights = np.zeros(n_total)
-    frame_weights[start[:, None] + np.arange(nf)] = w[:, None] / nf
-    c = np.cumsum(frame_weights[::-1])[::-1]
-    return c, float(np.sum(c**2)), float(np.sum(w**2) / nf)
+    light, read = _difference_response(n_groups, n_frames_per_group, n_drops)
+    covariance = shot_to_read * light @ light.T + read @ read.T
+    weights = np.linalg.solve(covariance, np.ones(n_groups - 1))
+    weights /= (n_frames_per_group + n_drops) * weights.sum()
+    c = weights @ light
+    return c, float(np.sum(c**2)), float(np.sum((weights @ read) ** 2))
 
 
 class RampReadout(AbstractReadout):
@@ -235,15 +307,29 @@ class RampReadout(AbstractReadout):
     noise factor because their per-frame variance is not modeled here. Its
     detector refuses aperture rates (the aperture moments are the co-added law).
 
+    The weights never follow the data or a trial, so the slope is linear in the charge.
+    With ``shot_to_read = 0`` they are the equal weights above, which are the best ones
+    for read noise alone. Otherwise they are those of generalized least squares, with
+    the covariance of the groups at that ratio. Any choice gives the same mean for a
+    steady source.
+
+    A ``FlaggedPlan`` drops differences between groups, pixel by pixel. What is left of
+    all the integrations is fitted with one slope and a free level for each unbroken
+    stretch. A steady source keeps its mean and gains variance. A pixel without any
+    difference left has no slope and a variance of NaN.
+
     Attributes:
         n_groups: Groups per integration, at least two.
         n_frames_per_group: Frames averaged into one group.
         n_drops: Frames skipped between groups.
+        shot_to_read: Electrons per detector frame over the read variance of one
+            frame, at which the weights are the best ones. Static.
     """
 
     n_groups: int = eqx.field(static=True)
     n_frames_per_group: int = eqx.field(static=True, default=1)
     n_drops: int = eqx.field(static=True, default=0)
+    shot_to_read: float = eqx.field(static=True, default=0.0)
 
     def __check_init__(self):
         """Validate the read pattern.
@@ -257,6 +343,8 @@ class RampReadout(AbstractReadout):
                 raise ValueError(f"{name} must be an integer")
             if value < low:
                 raise ValueError(f"{name} must be at least {low}")
+        if not 0 <= self.shot_to_read < math.inf:
+            raise ValueError("shot_to_read must be finite and nonnegative")
 
     @property
     def frames_per_ramp(self) -> int:
@@ -279,10 +367,70 @@ class RampReadout(AbstractReadout):
     @property
     @override
     def label(self) -> str:
-        return f"ramp-g{self.n_groups}-f{self.n_frames_per_group}-d{self.n_drops}"
+        name = f"ramp-g{self.n_groups}-f{self.n_frames_per_group}-d{self.n_drops}"
+        return name + (f"-w{self.shot_to_read:g}" if self.shot_to_read else "")
 
     def _coefficients(self):
-        return _ramp_weights(self.n_groups, self.n_frames_per_group, self.n_drops)
+        return _ramp_weights(
+            self.n_groups, self.n_frames_per_group, self.n_drops, self.shot_to_read
+        )
+
+    def _flagged(self, plan):
+        """Coefficients of one slope over all ramps on increments and on read noise.
+
+        Each has the axes (integration, y, x, increment or group). Without flags they
+        are those of ``_coefficients``, divided by the number of integrations.
+        """
+        pattern = (self.n_groups, self.n_frames_per_group, self.n_drops)
+        light, read = map(jnp.asarray, _difference_response(*pattern))
+        kept = jnp.moveaxis(plan.kept, 1, -1)
+        covariance = self.shot_to_read * light @ light.T + read @ read.T
+        # A dropped difference leaves the covariance of the others as it is.
+        both = kept[..., None] & kept[..., None, :]
+        covariance = jnp.where(both, covariance, jnp.eye(self.n_groups - 1))
+        weights = jnp.linalg.solve(covariance, kept[..., None].astype(light.dtype))
+        weights = weights[..., 0]
+        # The charge of the kept differences, in detector frames, sets the scale.
+        spans = (self.n_frames_per_group + self.n_drops) * weights.sum((0, -1))
+        weights = weights / jnp.where(spans > 0, spans, jnp.nan)[..., None]
+        return weights @ light, weights @ read
+
+    @override
+    def variance_per_electron(self, plan):
+        if not isinstance(plan, FlaggedPlan):
+            _, shot_term, _ = self._coefficients()
+            return self.effective_frames**2 * shot_term / self.frames_per_ramp
+        light, _ = self._flagged(plan)
+        shot_term = len(plan.kept) * jnp.sum(light**2, (0, -1))
+        return self.effective_frames**2 * shot_term / self.frames_per_ramp
+
+    def interval_weights(self, plan: FramePlan) -> Array:
+        """Weights that turn the charge of a changing source into that of a steady one.
+
+        A slope weights the light in time: least at the ends of a ramp and most in its
+        middle, as ``6 u (1 - u)`` for many equally weighted groups, with ``u`` the
+        fraction of the ramp. The charge before the first read never enters. So a
+        source that brightens linearly gives the flux it has halfway between the first
+        and the last read, but one that peaks in the middle gives more than its mean.
+        Flags make the weights uneven, and then a linear change no longer cancels.
+
+        Multiply the charge that each detector frame adds, on the axes (integration,
+        frame, y, x), by a row of these weights and sum over the first two axes.
+        Give the first sum to ``read_out`` and the second to ``noise``.
+
+        Args:
+            plan: Schedule of the ramps, with their flags if there are any.
+
+        Returns:
+            Weights for the mean and for the variance, which broadcast to
+            ``(2, n_integrations, frames_per_ramp, ny, nx)``. Each row averages to one.
+        """
+        if isinstance(plan, FlaggedPlan):
+            light = jnp.moveaxis(self._flagged(plan)[0], -1, 1)
+        else:
+            light = jnp.asarray(self._coefficients()[0])[None, :, None, None]
+        rows = jnp.stack((light, light**2))
+        return rows / jnp.mean(rows, axis=(1, 2), keepdims=True)
 
     @override
     def check_detector(self, *, cic, excess) -> None:
@@ -338,7 +486,10 @@ class RampReadout(AbstractReadout):
     @override
     def read_variance(self, plan, like, read):
         count = align_offset(plan.n_frames.astype(like.dtype), like.shape)
-        _, _, read_term = self._coefficients()
+        if isinstance(plan, FlaggedPlan):
+            read_term = len(plan.kept) * jnp.sum(self._flagged(plan)[1] ** 2, (0, -1))
+        else:
+            _, _, read_term = self._coefficients()
         return (
             (self.effective_frames**2)
             * read_term
