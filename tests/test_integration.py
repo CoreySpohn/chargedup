@@ -176,8 +176,6 @@ def test_sampling_and_status():
     ):
         with pytest.raises(ValueError):
             d.gather(bad)
-    with pytest.raises(ValueError, match="covariance"):
-        eqx.filter_jit(d.noise)(jnp.ones(SHAPE), FramePlan(1.0, 1))
     with pytest.raises(ValueError, match="scalar frame"):
         d.dark_charge(FramePlan([1.0], 1))
     with pytest.raises(ValueError, match="offset"):
@@ -291,10 +289,63 @@ def test_window_charge_and_read():
     _close(sums, jnp.stack((moments, moments * jnp.array([-1, 1]))), 128)
     with pytest.raises(ValueError, match="charge_grid"):
         d.noise(mean, plan)
-    with pytest.raises(ValueError, match="covariance"):
-        d.noise(charge.data, plan)
     with pytest.raises(ValueError, match="inside"):
         replace(d, origin_yx=(4, 2))
+
+
+@vv.case("detector-ipc", "code-verification")
+def test_the_noise_of_coupled_pixels():
+    """Fails if noise or law drop the coupling, its margin or the status of a read.
+
+    A window two pixels in from the edges, so light comes from its margin. The
+    covariance of the law is K diag(v) K^T of the charge on charge_grid, cut to the
+    window, plus the read noise, written out as matrices. An unknown charge in the
+    margin, infinite or NaN, marks the read and the variance of the pixels that the
+    status marks. Beyond the edge of the array it marks nothing.
+    """
+    ipc = InterpixelCapacitance([[0.0, 0.02, 0.0], [0.03, 0, 0.04], [0.0, 0.05, 0.0]])
+    whole = _detector((7, 7), ipc=ipc, offset_e=4.0)
+    detector = replace(whole, origin_yx=(2, 2), shape=(3, 3))
+    plan = FramePlan(10.0, 2)
+    charge = jnp.linspace(5.0, 60.0, 25).reshape(5, 5)
+    noise = eqx.filter_jit(detector.noise)(charge, plan)
+    np.testing.assert_array_equal(noise.kernel, ipc.kernel)
+    assert noise.before.shape == (5, 5) and noise.after.shape == (3, 3)
+    couple = np.asarray(jax.vmap(ipc.couple)(jnp.eye(25).reshape(25, 5, 5)))
+    couple = couple.reshape(25, 25).T
+    cut = np.arange(25).reshape(5, 5)[1:4, 1:4].ravel()
+    shot = couple[cut] @ np.diag(noise.before.ravel()) @ couple[cut].T
+    wanted = shot + np.diag(noise.after.ravel())
+    law = detector.law(charge, plan, 0)
+    covariance = law.noise.covary(jnp.eye(9).reshape(1, 3, 3, 9))
+    _close(covariance.reshape(9, 9), wanted)
+    _close(law.noise.variance[0], np.diag(wanted).reshape(3, 3))
+    _close(detector.variance(charge, plan), np.diag(wanted).reshape(3, 3))
+
+    # A charge in the margin above the middle column couples into the first row.
+    for value in (jnp.nan, jnp.inf, -jnp.inf):
+        lost = charge.at[0, 2].set(value)
+        noise, law = detector.noise(lost, plan), detector.law(lost, plan, 0)
+        bad = np.asarray(detector.status(lost, plan) != 0)
+        assert bad[0, 1] and not bad[1:].any()
+        assert np.isnan(noise.before[0, 2]) and np.isnan(noise.before).sum() == 1
+        np.testing.assert_array_equal(np.isnan(noise.after), bad)
+        np.testing.assert_array_equal(law.status[0] != 0, bad)
+        np.testing.assert_array_equal(np.isnan(law.noise.variance[0]), bad)
+
+    # The same place in a window on the first row is beyond the array.
+    edge = replace(whole, origin_yx=(0, 2), shape=(3, 3))
+    beyond, nothing = charge.at[0].set(jnp.nan), charge.at[0].set(0.0)
+    for read in (edge.read_out, edge.variance, edge.status, edge.noise):
+        found, wanted = read(beyond, plan), read(nothing, plan)
+        jax.tree.map(np.testing.assert_array_equal, found, wanted)
+
+    # A fit has stepped to a dark current that no detector has.
+    stepped = eqx.tree_at(
+        lambda d: d.hardware.dark_current_e_per_pixel_s, detector, jnp.asarray(-10.0)
+    )
+    noise = stepped.noise(charge, plan)
+    assert np.isnan(noise.before).all() and np.isnan(noise.after).all()
 
 
 def _law(detector, plan, charges):
@@ -466,3 +517,41 @@ def test_a_read_that_is_drawn():
         assert np.max(np.abs(miss) / width) < 5 / 20_000**0.5
         excess = np.cov(drawn.T) - wanted
         assert np.max(np.abs(excess) / np.outer(width, width)) < 5 * 0.01
+
+
+@vv.case("detector-pixel-scale", "code-verification")
+def test_oblique_pixels_and_a_moved_axis():
+    """Fails if a side is taken for both, an area is a square or the axis stays.
+
+    A Gaussian on the sky, two pixels wide, has its mean where the inverse of
+    the basis puts it, and its light in the area of the parallelogram. The
+    pixel box and the taper do not move a mean. The array ends six widths from
+    the Gaussian, so less than 1e-8 of the light is outside.
+    """
+    basis, axis = ((0.125, 0.0), (-0.02, 0.15)), (11.3, 9.6)
+    plain = _detector((24, 24), flat=None, response=None, oversample=3)
+    detector = replace(plain, axis_xy=axis, basis_arcsec=basis)
+    assert detector.grid.basis == basis and plain.grid.basis == ((PIXEL, 0), (0, PIXEL))
+    cells = detector.cells()
+    x, y = cells.coordinates()
+    at, width = np.array([0.02, -0.03]), 0.21
+    data = jnp.exp(-((x - at[0]) ** 2 + (y - at[1]) ** 2) / (2 * width**2))
+    # The cutoff only has to be below half a cycle per sample to be taken.
+    out = detector.gather(Image(data, 0, cells, (), "density", 2.0)).data
+    total = float(jnp.sum(out))
+    np.testing.assert_allclose(total, 2 * np.pi * width**2, rtol=1e-7)
+    rows, columns = np.indices(out.shape)
+    centre = [float(jnp.sum(out * columns)), float(jnp.sum(out * rows))]
+    expected = np.linalg.solve(basis, at) + axis
+    np.testing.assert_allclose(np.array(centre) / total, expected, rtol=0, atol=1e-6)
+
+
+def test_an_axis_or_basis_that_is_not_one_is_refused():
+    """Fails if a wrong shape or a singular basis is accepted."""
+    detector = _detector((4, 5), flat=None)
+    with pytest.raises(ValueError, match="column and row"):
+        replace(detector, axis_xy=(1.0,))
+    with pytest.raises(ValueError, match="2 by 2"):
+        replace(detector, basis_arcsec=((0.1, 0.0),))
+    with pytest.raises(ValueError, match="singular"):
+        replace(detector, basis_arcsec=((0.1, 0.0), (0.2, 0.0)))
