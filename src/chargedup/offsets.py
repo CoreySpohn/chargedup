@@ -19,13 +19,14 @@ from optixstuff import (
     Observation,
     RampPlan,
     ZeroPoint,
-    align_band,
     finish_status,
     offset_mean,
     per_pixel_rate,
     prepare_rates,
 )
 from optixstuff.status import INFEASIBLE_RATE
+
+from chargedup._align import align_band
 
 
 class ReadOffsets(eqx.Module):

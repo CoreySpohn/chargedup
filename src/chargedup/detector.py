@@ -22,7 +22,6 @@ from optixstuff import (
     PixelGrid,
     Rates,
     ZeroPoint,
-    align_band,
     check_electrons,
     diagonal_slopes,
     finish_status,
@@ -32,6 +31,7 @@ from optixstuff import (
     require_concrete_offset,
 )
 
+from chargedup._align import align_band
 from chargedup.coupling import InterpixelCapacitance, apply_kernel
 from chargedup.readout import AbstractReadout, CoaddedReadout
 from chargedup.response import ChargeResponse, diffusion_margin_px, sample_pixels

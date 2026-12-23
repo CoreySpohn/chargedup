@@ -16,12 +16,13 @@ from jaxtyping import Array
 from optixstuff import (
     FramePlan,
     Rates,
-    align_offset,
     coadded_draw,
     coadded_moments,
     moment_rate,
     per_pixel_rate,
 )
+
+from chargedup._align import align_offset
 
 
 class AbstractReadout(eqx.Module):
