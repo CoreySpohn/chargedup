@@ -220,7 +220,11 @@ def sample_pixels(
     multiplier = response.multiplier(cycles_x * qx, cycles_y * qy, pixel_pitch_um)
 
     def phase(cycles, shift, length):
-        """Build the static grid shift with the Nyquist bin suppressed.
+        """Build the static grid shift, real at the Nyquist bin of an even length.
+
+            That bin is a wave of alternate signs, which nobody can tell from its
+            mirror image. The mean of the two shifts is the cosine. Without the
+            wave, light that ends anywhere would ring over the whole image.
 
         Args:
             cycles: FFT frequencies along the axis, in cycles per sample.
@@ -228,11 +232,11 @@ def sample_pixels(
             length: Transform length along the axis.
 
         Returns:
-            The phase ramp, zero at the Nyquist bin of an even length.
+            The phase ramp.
         """
         ramp = np.exp(2j * np.pi * cycles * shift)
         if length % 2 == 0:
-            ramp[length // 2] = 0
+            ramp[length // 2] = np.cos(np.pi * shift)
         return like(ramp, multiplier)
 
     ramp_x = phase(cycles_x, dx, nx_f)
