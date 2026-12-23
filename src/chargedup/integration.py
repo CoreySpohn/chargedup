@@ -38,7 +38,6 @@ from chargedup.readout import CoaddedReadout, FlaggedPlan, RampReadout
 from chargedup.response import ChargeResponse, sample_pixels
 
 _GUARD_PX = 6
-_STATUS_EXTRA_PX = 4
 
 
 class AbstractDetector(eqx.Module):
@@ -427,11 +426,20 @@ class AbstractPixelArray(AbstractDetector):
         at 1, 2 and 3 samples per pixel (cutoffs 0.25, 0.5 and 1 cycle
         per pixel). These are examples, not bounds near Nyquist.
 
-        Keep finite contributions even where another source is unknown.
-        Nonfinite samples enter as zero. Status spreads by margin_px plus
-        four pixels for interpolation. Fourier tails can extend farther.
+        **Marks.** Keep finite contributions even where another source is unknown.
+        Nonfinite samples enter as zero. Status spreads by margin_px, as far as
+        charge and coupling reach, and by one pixel more: the light inside a pixel
+        is read between its samples, which takes in the ones beside it.
         Combine status over components and take the central grid.shape
         for the recorded frame. Coupling is already included in the reach.
+
+        **Beside bright light take two samples per pixel.** The interpolation has a
+        faint tail, longer the closer the samples are to the coarsest that the light
+        allows, so one width does not serve all light. For pixels of 0.45 lambda/D
+        without diffusion, and nothing in place of the unknown light, the first pixel
+        without a mark was off by 1.7, 8 and 24 percent (rms) of the light in a dark
+        hole with 1, 11 and 130 times as much light around it. With oversample=2 it
+        was off by 0.2, 0.6 and 2 percent.
         """
         if light.grid != self.cells():
             raise ValueError("light must be sampled on detector.cells()")
@@ -446,14 +454,14 @@ class AbstractPixelArray(AbstractDetector):
         values = jnp.where(jnp.isfinite(light.data), light.data, 0.0)
         charge = self._integrate(values, light.axes, cutoff)
         leading = (1,) * len(light.axes)
-        radius = self.margin_px + _STATUS_EXTRA_PX
+        radius = self.margin_px + 1
         width = 2 * radius + 1
         # First combine the subpixels. A native sliding OR then covers
-        # the physical reach and the interpolation neighborhood.
+        # the physical reach and the samples beside a pixel.
         ny, nx = light.grid.shape
         words = light.status.reshape((*light.data.shape[:-2], ny // q, q, nx // q, q))
         words = jnp.bitwise_or.reduce(words, axis=(-3, -1))
-        border = _GUARD_PX - _STATUS_EXTRA_PX - self._reach
+        border = _GUARD_PX - 1 - self._reach
         status = jax.lax.reduce_window(
             words,
             jnp.int32(0),
