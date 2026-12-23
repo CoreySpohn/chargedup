@@ -65,8 +65,16 @@ class AbstractDetector(eqx.Module):
         """Return the light sampling grid, including the static margin."""
 
     @abstractmethod
-    def quantum_yield(self, nodes_nm: Array) -> Array:
+    def quantum_yield(self, wavelength_nm: Array) -> Array:
         """Return electrons per photon at each wavelength, including survival."""
+
+    @abstractmethod
+    def spectral_breaks_nm(self) -> np.ndarray:
+        """Return the wavelengths in nm between which the quantum yield is a line.
+
+        They are those of its table, and empty for a yield without color. Whoever
+        integrates light over a band cannot see a kink that is not here.
+        """
 
     @abstractmethod
     def gather(self, light: Image) -> Image:
@@ -352,9 +360,13 @@ class AbstractPixelArray(AbstractDetector):
         return self.grid.refined(self.oversample, self.margin_px + _GUARD_PX)
 
     @override
-    def quantum_yield(self, nodes_nm: Array) -> Array:
+    def quantum_yield(self, wavelength_nm: Array) -> Array:
         h = self.hardware
-        return h.survival_fraction * h.quantum_efficiency(nodes_nm)
+        return h.survival_fraction * h.quantum_efficiency(wavelength_nm)
+
+    @override
+    def spectral_breaks_nm(self) -> np.ndarray:
+        return self.hardware.spectral_breaks_nm()
 
     def _integrate(self, data, axes, cutoff_per_sample):
         """The linear part shared by collection and its transpose."""
