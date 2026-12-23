@@ -567,10 +567,17 @@ class IntegratingDetector(AbstractPixelArray):
         ipc = self.hardware.ipc
         if ipc is None:
             return total
-        return self._recorded(ipc.couple(self._on_array(total)))
+        return self.recorded(ipc.couple(self._on_array(total)))
 
-    def _recorded(self, value):
-        """Cut the recorded pixels out of a map on charge_grid."""
+    def recorded(self, value: ArrayLike) -> ArrayLike:
+        """Cut the recorded pixels out of a map on charge_grid.
+
+        Args:
+            value: A map on ``charge_grid``.
+
+        Returns:
+            Its values at the pixels of ``grid``.
+        """
         r = self._reach
         ny, nx = self.grid.shape
         return value[r : r + ny, r : r + nx]
@@ -613,7 +620,7 @@ class IntegratingDetector(AbstractPixelArray):
             excess = self._window(h.excess_noise_factor_sq, self._reach)
             coupled = h.ipc.couple_variance(excess * self._collected(charge, plan))
             # The flags of a pixel weight in time all that it records.
-            shot = self._recorded(coupled) * h.readout.variance_per_electron(plan)
+            shot = self.recorded(coupled) * h.readout.variance_per_electron(plan)
         known = ~is_unknown(self.status(charge, plan))
         return jnp.where(known, shot + self.read_variance(plan), jnp.nan)
 
