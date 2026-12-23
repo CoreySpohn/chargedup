@@ -23,6 +23,7 @@ from hwoutils.status import (
     is_unknown,
 )
 from jax import Array
+from jax.scipy.special import ndtr
 from jax.typing import ArrayLike
 from optixstuff import FramePlan
 from priorities import AbstractLaw, GridNoise
@@ -35,6 +36,11 @@ from chargedup.readout import CoaddedReadout
 # accuracy from 1e-12 to 35 electrons in a frame, with thresholds up to one gain.
 _ELECTRONS, _ORDER = 64, 48
 _ACCURACY = 1e-9  # tol: algorithm, relative error of both outcomes of a frame
+
+# The fewest light electrons that add a count in the best frame. Without clock-induced
+# charge ever shorter frames are better, and this loses 1 percent of the information.
+_LEAST = 0.02  # tol: algorithm, electrons per frame
+_STEPS = 24  # Newton steps from the right of the root, which all cases reach by 16.
 
 
 class CountScore(NamedTuple):
@@ -218,6 +224,66 @@ class CountingDetector(AbstractPixelArray):
             h.excess_noise_factor_sq != 1
         ):
             raise ValueError("the threshold removes the excess noise: leave it at one")
+
+    def best_frame_time_s(self, electrons_per_s: ArrayLike) -> Array:
+        """Return the frame time that measures a faint source in the least time.
+
+        A short frame holds mostly clock-induced charge, and each read costs its time
+        where it cannot overlap the next frame. A long frame holds two electrons that
+        count once. The result is the frame time with the most information about a
+        small change of the light in a given stretch of observatory time::
+
+            frame = detector.best_frame_time_s(electrons_per_s)
+            plan = FramePlan(frame, total_s / (frame + read_s))
+
+        It treats each electron as adding a count on its own, with the chance that it
+        passes the threshold through the register and the read noise. That is exact for
+        no threshold and no read noise, and costs under 1 percent of the noise at the
+        threshold of five read noises that counting uses.
+
+        Args:
+            electrons_per_s: Photoelectrons per pixel per second from all the light,
+                without the dark current, which the detector adds. A scalar, one per
+                band, or a map that broadcasts against the dark current.
+
+        Returns:
+            Seconds, shaped like the rate. Infinite where no electron arrives.
+        """
+        h = self.hardware
+        rate = jnp.asarray(electrons_per_s)
+        require_float64("the best frame time", rate)
+        total = rate + h.dark_current_e_per_pixel_s
+        noise = h.read_noise_e_rms
+        noisy = noise > 0
+        scaled = self.threshold_e / jnp.where(noisy, noise, 1.0)
+        spread = noise / self.em_gain
+        # The chances that read noise alone counts, and that one electron adds a count.
+        false = jnp.where(noisy, ndtr(-scaled), 0.0)
+        passes = jnp.exp(spread**2 / 2 - self.threshold_e / self.em_gain)
+        passes *= jnp.where(noisy, ndtr(scaled - spread), 1.0) / (1 - false)
+        # In one frame: c counts that no light makes, and u from the light. A read adds
+        # the time in which v would have come.
+        c = passes * h.clock_induced_charge_e_per_pixel_frame - jnp.log1p(-false)
+        per_s = passes * total
+        v = per_s * (0.0 if h.overlaps_read else h.read_time_s)
+
+        def residual(u):
+            """Zero where the information per time is largest, and concave."""
+            counted = -jnp.expm1(-(u + c))
+            slope = counted + (u + 2 * v) * jnp.exp(-(u + c)) - 2 * u - v
+            return (u + 2 * v) * counted - u * (u + v), slope
+
+        u = jnp.full(jnp.broadcast_shapes(c.shape, v.shape), 2.0, rate.dtype)
+        for _ in range(_STEPS):
+            value, slope = residual(u)
+            u = jnp.maximum(u - value / slope, _LEAST)
+        # One more step, with the slope held, gives the derivatives of the root.
+        u = jax.lax.stop_gradient(u)
+        value, slope = residual(u)
+        u = u - value / jax.lax.stop_gradient(slope)
+        u = jnp.where(u > _LEAST, u, _LEAST)
+        lit = per_s > 0
+        return jnp.where(lit, u / jnp.where(lit, per_s, 1.0), jnp.inf)
 
     def _law(self, total, plan, status):
         frames = plan.n_frames.astype(total.dtype)

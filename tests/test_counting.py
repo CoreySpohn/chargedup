@@ -323,3 +323,75 @@ def test_unused_pixel():
     np.testing.assert_array_equal(unknown, weights == 0)
     slope = jax.grad(lambda q: total(q, weights)[0][1])(bright)
     assert slope[1, 1] == 0 and jnp.all(jnp.isfinite(slope))
+
+
+def _noise_of_a_second(detector, rate, read_s, frame_s):
+    """Noise of a faint source after one second, from the exact law of the counts."""
+
+    def frame(charge):
+        law = detector.law(
+            jnp.full(detector.charge_grid.shape, charge), FramePlan(frame_s, 1), 0
+        )
+        return tuple(value[0, 0, 0] for value in law.moments())
+
+    (_, variance), (slope, _) = jax.jvp(frame, (rate * frame_s,), (1.0,))
+    # A source of one electron per second adds frame_s electrons to each frame.
+    return jnp.sqrt(variance * (frame_s + read_s)) / (slope * frame_s)
+
+
+# Rate in electrons per pixel per second, dark current, clock-induced charge, read time.
+CASES = {
+    "dim": (1e-4, 3e-5, 0.0013, 0.0),
+    "dim read": (1e-3, 3e-5, 0.02, 1.0),
+    "middle": (0.03, 3e-5, 0.0013, 0.0),
+    "middle read": (0.3, 1e-3, 0.01, 0.5),
+    "bright": (30.0, 3e-5, 0.0013, 0.0),
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", CASES)
+def test_the_best_frame_time_against_a_search_of_the_exact_law(case):
+    """Fails if the frame time is more than 1 percent of noise from the best one.
+
+    Brute force over 600 frame times, a factor of 30 to each side, with the law of the
+    counts itself, which sums over electrons and read noise. The threshold is five read
+    noises and the register gain 1000.
+    """
+    rate, dark, cic, read_s = CASES[case]
+    detector = _detector(
+        response=None,
+        pixel_pitch_um=None,
+        dark_current_e_per_pixel_s=dark,
+        clock_induced_charge_e_per_pixel_frame=cic,
+        read_time_s=read_s,
+    )
+    chosen = detector.best_frame_time_s(rate)
+    times = chosen * jnp.geomspace(1 / 30, 30, 600)
+    noise = jax.jit(jax.vmap(lambda t: _noise_of_a_second(detector, rate, read_s, t)))
+    searched = noise(times)
+    assert 0 < jnp.nanargmin(searched) < times.size - 1
+    assert noise(chosen[None])[0] <= 1.01 * jnp.nanmin(searched)
+
+
+def test_the_best_frame_time_of_an_ideal_register():
+    """Closed form without threshold, read noise or dark: (1 - u) exp(u) = exp(-c).
+
+    ``u`` is the electrons of light in a frame and ``c`` the clock-induced charge. With
+    ``u = 1/2`` the charge is ``c = -log(1/2) - 1/2``. Then the derivatives in the rate
+    and under vmap, the frames where nothing bounds them and where no light comes.
+    """
+    charge = float(np.log(2.0) - 0.5)
+    ideal = dict(response=None, pixel_pitch_um=None, dark_current_e_per_pixel_s=0.0)
+    quiet = dict(threshold_e=0.0, read_noise_e_rms=0.0)
+    detector = _detector(
+        clock_induced_charge_e_per_pixel_frame=charge, **ideal, **quiet
+    )
+    np.testing.assert_allclose(detector.best_frame_time_s(0.1), 5.0, rtol=1e-12)
+    rates = jnp.array([0.1, 2.0])
+    frames = jax.vmap(detector.best_frame_time_s)(rates)
+    np.testing.assert_allclose(frames, 0.5 / rates, rtol=1e-12)
+    check_grads(detector.best_frame_time_s, (0.3,), order=1, modes=("fwd", "rev"))
+    assert detector.best_frame_time_s(0.0) == jnp.inf
+    bare = _detector(clock_induced_charge_e_per_pixel_frame=0.0, **ideal, **quiet)
+    np.testing.assert_allclose(bare.best_frame_time_s(1.0), 0.02, rtol=1e-12)

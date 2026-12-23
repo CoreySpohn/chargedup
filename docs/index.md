@@ -13,7 +13,8 @@ field, gain and readout, built on the `AbstractDetector` contract from optixstuf
   a recorded ramp plan and a joint Gaussian law for shared read offsets.
 - `chargedup.counting.CountingDetector` counts frames in which the amplified signal
   plus read noise strictly exceeds the output threshold. Counts require float64, and
-  the light must not change between the frames of a plan.
+  the light must not change between the frames of a plan. Its
+  `best_frame_time_s` gives the frame time for a rate of electrons.
 
 ## Pixel rates and masks
 
