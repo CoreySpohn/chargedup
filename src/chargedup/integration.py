@@ -9,6 +9,7 @@ in electrons per count and the variance by its square.
 import math
 from abc import abstractmethod
 from dataclasses import replace
+from functools import partial
 from operator import index
 from typing import ClassVar, override
 
@@ -82,6 +83,28 @@ class AbstractDetector(eqx.Module):
     @abstractmethod
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
         """Return mean recorded electrons on grid from the full gathered charge."""
+
+    def push_forward(self, added: Array, charge: Array, plan: FramePlan) -> Array:
+        """Return what a little more charge adds to a record that holds some already.
+
+        This is the tangent of ``read_out`` at ``charge``. ``pull_back`` takes the same
+        tangent the other way, from a weighted sum of the record to the charge. Where
+        the record is linear the charge does not matter. In a detector that counts
+        photons an electron adds the less the fuller its pixel is: half of a count
+        with 0.7 electrons in a frame, and nothing at the light at which each frame
+        counts already.
+
+        Args:
+            added: Electrons that come on top, on the grid of ``gather``.
+            charge: All the charge about which the record is a line, on the same grid.
+            plan: Schedule of the read.
+
+        Returns:
+            What the record on ``grid`` gains, 0 where ``status`` at ``charge`` is
+            unknown.
+        """
+        read = partial(self.read_out, plan=plan)
+        return jax.jvp(read, (charge,), (added,))[1]
 
     @abstractmethod
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
