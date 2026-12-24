@@ -23,10 +23,10 @@ from hwoutils.random import poisson
 from hwoutils.status import (
     INVALID_SETTING,
     NO_SLOPE,
-    NONFINITE,
     SATURATED,
     as_status,
     is_unknown,
+    nonfinite_status,
 )
 from jax import Array
 from jax.typing import ArrayLike
@@ -692,11 +692,11 @@ class IntegratingDetector(AbstractPixelArray):
 
     @override
     def status(self, charge: Array, plan: FramePlan) -> Array:
-        words = jnp.where(jnp.isfinite(self._mean(charge, plan)), 0, NONFINITE)
+        words = nonfinite_status(self._mean(charge, plan))
         if isinstance(plan, FlaggedPlan):
             words |= jnp.where(jnp.any(plan.kept, axis=(0, 1)), 0, NO_SLOPE)
         filled = self._well_status(self._collected(charge, plan), plan)
-        return words.astype(jnp.int32) | filled | self._settings_status()
+        return words | filled | self._settings_status()
 
     @override
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
