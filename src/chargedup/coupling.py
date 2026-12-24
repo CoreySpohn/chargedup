@@ -25,7 +25,7 @@ def apply_kernel(image: Array, kernel: Array) -> Array:
         kernel: Odd-by-odd taps ``(ky, kx)``.
 
     Returns:
-        Array with floating taps retained for integer inputs, shaped like ``image``.
+        Array of the shape of ``image``, and of its dtype where that is a float.
 
     Raises:
         ValueError: If ``image`` has fewer than two axes (invariant: the layout
@@ -33,8 +33,7 @@ def apply_kernel(image: Array, kernel: Array) -> Array:
     """
     if image.ndim < 2:
         raise ValueError("inter-pixel coupling needs per-pixel rates")
-    if not jnp.issubdtype(image.dtype, jnp.inexact):
-        image = image.astype(jnp.result_type(kernel, 1.0))
+    image = as_float_leaf(image)
     ky, kx = kernel.shape
     cy, cx = ky // 2, kx // 2
     ny, nx = image.shape[-2:]

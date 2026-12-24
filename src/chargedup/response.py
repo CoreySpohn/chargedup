@@ -89,11 +89,9 @@ class ChargeResponse(eqx.Module):
     def _sigma(self):
         return eqx.error_if(
             self.diffusion_sigma_um,
-            ~(
-                (self.diffusion_sigma_um >= 0)
-                & (self.diffusion_sigma_um <= self.max_sigma_um)
-            ),
-            "diffusion_sigma_um exceeds max_sigma_um or is invalid for this width",
+            self.diffusion_sigma_um > self.max_sigma_um,
+            "diffusion_sigma_um exceeds max_sigma_um: the margin is too small "
+            "for this width",
         )
 
     def displacements(self, pixel_pitch_um: tuple[float, float]) -> tuple[Array, Array]:

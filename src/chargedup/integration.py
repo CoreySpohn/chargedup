@@ -583,16 +583,15 @@ class AbstractPixelArray(AbstractDetector):
         # Beyond the array there is neither charge nor a well.
         filled = electrons / frames / jnp.where(well > 0, well, 1.0)
         if h.ipc is not None:
-            footprint = h.ipc.footprint
-            cy, cx = (n // 2 for n in footprint.shape)
-            ny, nx = filled.shape
+            # Tap (a, b) brings the charge of the pixel (a - cy, b - cx) before.
+            taps = h.ipc.footprint
+            (cy, cx), (ny, nx) = (n // 2 for n in taps.shape), filled.shape
             padded = jnp.pad(filled, ((cy, cy), (cx, cx)))
             filled = jnp.zeros_like(filled)
-            for i, j in np.ndindex(footprint.shape):
-                source = padded[
-                    2 * cy - i : 2 * cy - i + ny, 2 * cx - j : 2 * cx - j + nx
-                ]
-                filled = jnp.maximum(filled, jnp.where(footprint[i, j], source, 0.0))
+            for a, b in np.ndindex(taps.shape):
+                y, x = 2 * cy - a, 2 * cx - b
+                came = jnp.where(taps[a, b], padded[y : y + ny, x : x + nx], 0.0)
+                filled = jnp.maximum(filled, came)
         filled = self.recorded(filled)
         if isinstance(plan, FlaggedPlan):
             filled = filled * h.readout.used_fraction(plan)
