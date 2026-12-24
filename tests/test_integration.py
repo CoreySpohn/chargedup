@@ -12,7 +12,7 @@ import pytest
 from hwoutils.status import NONFINITE, SATURATED, is_unknown
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
-from optixstuff import Band, FramePlan, Rates
+from optixstuff import FramePlan
 from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, Image
 from priorities import INVALID_VARIANCE, Gaussian, GridNoise, SetLaw
 from scipy.special import sici
@@ -224,8 +224,6 @@ def test_sampling_and_status():
         d.dark_charge(FramePlan([1.0], 1))
     with pytest.raises(ValueError, match="offset"):
         _detector(offset_e=jnp.zeros((2, 3)))
-    with pytest.raises(ValueError, match="pose"):
-        _detector(registration_mas=(1.0, 0.0))
 
 
 @vv.case("detector-ipc", "code-verification")
@@ -435,12 +433,10 @@ def test_coadd_and_draws():
     law = _law(d, plan, charges.data)
     for i, scale in enumerate(scales):
         _close(charges.data[i], expose(d, scale).data)
-        rates = Rates(
-            (Band(500.0, 600.0),), "electron", planet=scale * 6 * jnp.ones((1, *SHAPE))
-        )
-        mean, variance = d.hardware.mean_and_variance(rates, plan, offset=4.0)
-        _close(law.center[i], mean[0])
-        _close(law.variance[i], variance[0])
+        # Six electrons per pixel and second for six seconds, dark and three CIC.
+        electrons = d.hardware.flat * scale * 36 + 0.3 * 6 + 0.4 * 3
+        _close(law.center[i], electrons + 4.0)
+        _close(law.variance[i], 1.3 * electrons + 3 * 1.7**2)
     n = 1600
     keys = jax.random.split(jax.random.key(0), n)
     samples = eqx.filter_jit(jax.vmap(SetLaw.sample, (None, 0)))(law, keys)

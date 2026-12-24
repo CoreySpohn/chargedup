@@ -10,11 +10,11 @@
 
 # chargedup
 
-**chargedup** is detector physics for coronagraph simulation: pixel response, inter-pixel capacitance, flat field, gain and readout, written in JAX and Equinox. The concrete detectors build on the `AbstractDetector` contract from [optixstuff](https://github.com/CoreySpohn/optixstuff).
+**chargedup** is detector physics for coronagraph simulation: pixel response, inter-pixel capacitance, flat field, gain and readout, written in JAX and Equinox.
 
-`IntegratingDetector` collects an optical field over the pixels (box and charge diffusion as one Fourier multiplier on the band-limited oversampled intensity), then applies the flat, inter-pixel capacitance, read noise and gain in a fixed order, with the exact marginal variance and correlated draws. `CoaddedReadout` is the readout law of a sum of whole frames.
+`IntegratingDetector` holds the pixels and the electronics. `chargedup.integration.IntegratingDetector` collects an optical field over those pixels (box and charge diffusion as one Fourier multiplier on the band-limited oversampled intensity), then applies the flat, inter-pixel capacitance and read noise in a fixed order, with the exact marginal variance and correlated draws. `CoaddedReadout` is the readout law of a sum of whole frames, `RampReadout` of a fitted slope.
 
-`chargedup.counting.CountingDetector` counts the frames above an output threshold with a binomial law. `OffsetNoiseDetector` models a single-band rate image with correlated read offsets. See the [detector laws and input masks](docs/index.md) for units and binding requirements.
+`chargedup.counting.CountingDetector` counts the frames above an output threshold with a binomial law. The [documentation](docs/index.md) says which object does what.
 
 ## Installation
 

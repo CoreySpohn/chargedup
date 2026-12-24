@@ -1,7 +1,5 @@
 """Fitted ramps against single electrons and a dense least-squares fit."""
 
-from functools import partial
-
 import equinox as eqx
 import ineedvalidation as vv
 import jax
@@ -10,7 +8,7 @@ import numpy as np
 import pytest
 from hwoutils.status import SATURATED
 from jax.test_util import check_grads
-from optixstuff import Band, FramePlan, Rates
+from optixstuff import FramePlan
 from optixstuff.light import Image
 from priorities.testing import KS_SCALE, check_law, check_shifts
 from scipy.stats import norm
@@ -231,11 +229,6 @@ def test_steady_drift():
     np.testing.assert_allclose(
         coupled.variance(jnp.array([[40.0, 90.0]]), plan), expected, rtol=1e-12
     )
-    old = coupled.hardware
-    rates = Rates((Band(500.0, 600.0),), "electron", planet=jnp.ones((1, 1, 2)))
-    for refused in (old.mean_and_variance, partial(old.draw, jax.random.key(0))):
-        with pytest.raises(ValueError, match="flags"):
-            refused(rates, plan)
     with pytest.raises(ValueError, match="flags"):
         FlaggedPlan(1.0, bad.astype(int), jump)
 
