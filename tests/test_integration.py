@@ -19,6 +19,7 @@ from scipy.special import sici
 
 from chargedup import ChargeResponse, InterpixelCapacitance
 from chargedup import IntegratingDetector as Hardware
+from chargedup.coupling import apply_kernel
 from chargedup.integration import IntegratingDetector
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires float64")
@@ -453,7 +454,7 @@ def test_a_full_pixel_is_unknown_with_those_that_it_reaches():
 
     Three frames of 1 dark electron each. Of two pixels in a window, one is 0.1 under
     the well of 100 in each frame and one is 0.1 over. A star of ten wells beside the
-    window reaches three of its pixels through the coupling.
+    window reaches one recorded pixel through the vertical tap.
     """
     ipc = InterpixelCapacitance([[0, 0.1, 0], [0.02, 0, 0.04], [0, 0.05, 0]])
     plan = FramePlan(2.0, 3)
@@ -472,7 +473,8 @@ def test_a_full_pixel_is_unknown_with_those_that_it_reaches():
     whole = _detector((7, 8), ipc=ipc, full_well_e=well)
     window = replace(whole, origin_yx=(2, 2), shape=SHAPE)
     around = jnp.pad(charge, 1).at[0, 4].set(3000.0)
-    marked[:3, :3] = marked[1:4, 2:5] = marked[0, 2:5] = SATURATED
+    marked[1, :3] = marked[:3, 1] = SATURATED
+    marked[2, 2:5] = marked[:, 3] = SATURATED
     np.testing.assert_array_equal(window.status(around, plan), marked)
     everywhere = jnp.zeros((7, 8)).at[1:7, 1:8].set(around)
     seen = whole.status(everywhere, plan)[2:6, 2:7]
@@ -655,3 +657,34 @@ def test_an_axis_or_basis_that_is_not_one_is_refused():
         replace(detector, basis_arcsec=((0.1, 0.0),))
     with pytest.raises(ValueError, match="singular"):
         replace(detector, basis_arcsec=((0.1, 0.0), (0.2, 0.0)))
+
+
+def test_integer_charge_keeps_fractional_taps():
+    """An impulse deposits a quarter of its charge in each adjacent pixel."""
+    image = jnp.array([[0, 2, 0]])
+    taps = jnp.array([[0.25, 0.5, 0.25]])
+    np.testing.assert_array_equal(apply_kernel(image, taps), [[0.5, 1.0, 0.5]])
+
+
+def test_zero_fitted_well():
+    """A fit cannot reduce a well capacity to zero."""
+    detector = IntegratingDetector(
+        Hardware(shape=(5, 5), pixel_scale_arcsec=0.01, full_well_e=1.0)
+    )
+    fitted = eqx.tree_at(lambda d: d.hardware.full_well_e, detector, jnp.array(0.0))
+    assert fitted._settings_status() != 0
+
+
+def test_saturation_follows_charge():
+    """A single off-center tap has no diagonal neighbors."""
+    taps = np.array([[0.0, 0.0, 0.0], [0.0, 0.8, 0.2], [0.0, 0.0, 0.0]])
+    ipc = InterpixelCapacitance.from_kernel(taps)
+    detector = IntegratingDetector(
+        Hardware(shape=(5, 5), pixel_scale_arcsec=0.01, full_well_e=1.0, ipc=ipc)
+    )
+    charge = jnp.zeros(detector.charge_grid.shape).at[2, 2].set(2.0)
+    expected = np.zeros((5, 5), int)
+    expected[2, 2:4] = SATURATED
+    np.testing.assert_array_equal(
+        detector._well_status(charge, FramePlan(1.0, 1)), expected
+    )

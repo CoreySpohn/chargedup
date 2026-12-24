@@ -23,7 +23,7 @@ from hwoutils.status import (
     is_unknown,
 )
 from jax import Array
-from jax.scipy.special import ndtr
+from jax.scipy.special import log_ndtr, ndtr
 from jax.typing import ArrayLike
 from optixstuff import FramePlan
 from priorities import AbstractLaw, GridNoise
@@ -264,8 +264,9 @@ class CountingDetector(AbstractPixelArray):
         spread = noise / self.em_gain
         # The chances that read noise alone counts, and that one electron adds a count.
         false = jnp.where(noisy, ndtr(-scaled), 0.0)
-        passes = jnp.exp(spread**2 / 2 - self.threshold_e / self.em_gain)
-        passes *= jnp.where(noisy, ndtr(scaled - spread), 1.0) / (1 - false)
+        log_pass = spread**2 / 2 - self.threshold_e / self.em_gain
+        log_pass += jnp.where(noisy, log_ndtr(scaled - spread), 0.0)
+        passes = jnp.exp(log_pass - jnp.log1p(-false))
         # In one frame: c counts that no light makes, and u from the light. A read adds
         # the time in which v would have come.
         c = passes * h.clock_induced_charge_e_per_pixel_frame - jnp.log1p(-false)

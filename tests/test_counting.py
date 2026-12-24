@@ -486,3 +486,19 @@ def test_the_best_frame_time_of_an_ideal_register():
     assert detector.best_frame_time_s(0.0) == jnp.inf
     bare = _detector(clock_induced_charge_e_per_pixel_frame=0.0, **ideal, **quiet)
     np.testing.assert_allclose(bare.best_frame_time_s(1.0), 0.02, rtol=1e-12)
+
+
+def test_frame_time_at_high_read_noise():
+    """At zero threshold the optimal rate solves u=1-exp(-u)/2."""
+    from scipy.optimize import brentq
+    from scipy.special import erfcx
+
+    detector = CountingDetector(
+        Hardware(pixel_scale_arcsec=0.01, shape=(5, 5), read_noise_e_rms=50.0),
+        em_gain=1.0,
+        threshold_e=0.0,
+    )
+    expected = brentq(lambda u: 1 - 0.5 * np.exp(-u) - u, 0.1, 1.0) / erfcx(
+        50 / np.sqrt(2)
+    )
+    np.testing.assert_allclose(detector.best_frame_time_s(1.0), expected, rtol=1e-9)
