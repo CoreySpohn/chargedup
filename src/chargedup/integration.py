@@ -603,6 +603,28 @@ class AbstractPixelArray(AbstractDetector):
         ny, nx = self.grid.shape
         return value[r : r + ny, r : r + nx]
 
+    def on_charge(self, noise: GridNoise) -> GridNoise:
+        """Return the same noise in a form that has room for light on ``charge_grid``.
+
+        Light that a law does not know, such as a star image, falls on the pixels of
+        ``charge_grid`` and reaches the record through the coupling of this detector.
+        The noise of a detector that couples has that form already. One that somebody
+        states for the record, a variance for each recorded pixel, has no coupling: it
+        is then all read noise, and the charge has none of its own.
+
+        Args:
+            noise: Noise of some exposures ``(E, ny, nx)``.
+
+        Returns:
+            The noise, with the same covariance.
+        """
+        ipc = self.hardware.ipc
+        if noise.kernel is not None or ipc is None:
+            return noise
+        after = noise.before + noise.after
+        before = jnp.zeros((len(after), *self.charge_grid.shape), after.dtype)
+        return GridNoise(before, after, ipc.kernel, noise.offsets)
+
     def _used_weights(self, weights, known):
         """Check aperture weights, and make those of an unknown pixel NaN if used."""
         if weights.shape != self.grid.shape:
