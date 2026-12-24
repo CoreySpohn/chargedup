@@ -40,11 +40,6 @@ class AbstractReadout(eqx.Module):
         """
         return 1.0
 
-    @property
-    @abc.abstractmethod
-    def label(self) -> str:
-        """Static name of the readout configuration, stamped beside the gain."""
-
     def check_detector(self, *, cic, excess) -> None:
         """Refuse noise settings this law does not model; the default accepts all.
 
@@ -73,11 +68,6 @@ class CoaddedReadout(AbstractReadout):
     The variance of the charge is F2 times its mean, and read noise adds
     ``n_frames * read**2``.
     """
-
-    @property
-    @override
-    def label(self) -> str:
-        return "coadded"
 
     @override
     def read_variance(self, plan, like, read):
@@ -294,16 +284,6 @@ class RampReadout(AbstractReadout):
     def effective_time_fraction(self) -> float:
         """Span between the first and last group centres in units of one ramp."""
         return self.effective_frames / self.frames_per_ramp
-
-    @property
-    @override
-    def label(self) -> str:
-        name = f"ramp-g{self.n_groups}-f{self.n_frames_per_group}-d{self.n_drops}"
-        return name + (
-            f"-w{self.shot_to_read_variance_ratio:g}"
-            if self.shot_to_read_variance_ratio
-            else ""
-        )
 
     def _coefficients(self):
         return _ramp_weights(
