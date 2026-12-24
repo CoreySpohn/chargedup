@@ -1,4 +1,7 @@
-"""Threshold probabilities for a Poisson input and an ideal EM register."""
+"""Threshold probabilities for a Poisson input and an ideal EM register.
+
+The model is that of Basden, Haniff and Mackay (2003) and Hirsch et al. (2013).
+"""
 
 from functools import lru_cache, partial
 from math import lgamma, log, sqrt
@@ -275,7 +278,8 @@ def binomial_log_mass(count, frames, log_p, log_q):
 
     The mass is exp(-N KL) times a Stirling prefactor. The deviance terms
     cancel at the mode where the plain sum of a log coefficient and two weighted
-    logs loses the whole value: 1e-12 at 2000 frames, order one beyond 1e16.
+    logs loses the whole value: 1e-12 at 2000 frames, order one beyond 1e16. The form is
+    that of Loader (2000).
 
     Args:
         count: Whole number of hit frames, at least two and at most frames - 2.
