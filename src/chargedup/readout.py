@@ -3,46 +3,27 @@
 import abc
 import functools
 import math
-from typing import ClassVar, override
+from typing import override
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
-from hwoutils.random import poisson
 from jax.typing import ArrayLike
 from jaxtyping import Array
-from optixstuff import (
-    FramePlan,
-    Rates,
-    coadded_draw,
-    coadded_moments,
-    moment_rate,
-    per_pixel_rate,
-)
+from optixstuff import FramePlan
 
 from chargedup._align import align_offset
 
 
 class AbstractReadout(eqx.Module):
-    """The part of the electron statistics that does not depend on the pixels' coupling.
+    """What the readout does to the statistics of the collected electrons.
 
-    A detector owns the order of operations: the flat multiplies the photocharge
-    (outside), the readout realizes the charge and its shot noise
-    (``charge_moments``, ``draw_charge``), the detector couples that charge once,
-    and the readout adds read noise last, uncoupled (``read_variance``,
-    ``draw_read``). The noise leaves belong to the detector and arrive as
-    arguments.
-
-    Attributes:
-        aperture_reducible: Whether the law of the integrated electrons is the
-            co-added frame law, so that the optixstuff aperture-rate moments
-            describe this readout. A readout with another law leaves it False and
-            its detector refuses aperture rates.
+    A detector owns the order of operations: the flat, the coupling and the offset.
+    The readout says what fraction of the integration is reported, how the variance
+    follows the collected electrons, and what the read adds. The noise leaves belong
+    to the detector and arrive as arguments.
     """
-
-    aperture_reducible: ClassVar[bool] = False
 
     @property
     def effective_time_fraction(self) -> float:
@@ -73,41 +54,6 @@ class AbstractReadout(eqx.Module):
         """
 
     @abc.abstractmethod
-    def charge_moments(
-        self, rates: Rates, plan: FramePlan, *, dark, cic, excess
-    ) -> tuple[Array, Array]:
-        """Mean and shot variance of the integrated charge before coupling.
-
-        Args:
-            rates: Per-pixel photocharge rates in electron/s, flat applied.
-            plan: Frame time and count per band.
-            dark: Dark current in electron per pixel per second.
-            cic: Clock-induced charge in electron per pixel per frame.
-            excess: Variance multiplier F2 of the gain, at least one.
-
-        Returns:
-            Charge mean and the variance of its realization, each ``(W, ...)``.
-        """
-
-    @abc.abstractmethod
-    def draw_charge(
-        self, key: Array, rates: Rates, plan: FramePlan, *, dark, cic, excess
-    ) -> Array:
-        """Sample the integrated charge before coupling, one value per pixel.
-
-        Args:
-            key: JAX PRNG key.
-            rates: Per-pixel photocharge rates in electron/s, flat applied.
-            plan: Frame time and count per band.
-            dark: Dark current in electron per pixel per second.
-            cic: Clock-induced charge in electron per pixel per frame.
-            excess: Variance multiplier F2 of the gain, at least one.
-
-        Returns:
-            Sampled charge of shape ``(W, ...)``.
-        """
-
-    @abc.abstractmethod
     def read_variance(self, plan: FramePlan, like: Array, read: Array) -> Array:
         """Variance the read adds to every pixel, uncorrelated.
 
@@ -120,58 +66,18 @@ class AbstractReadout(eqx.Module):
             Variance broadcastable to ``like``.
         """
 
-    def draw_read(self, key: Array, plan: FramePlan, like: Array, read: Array) -> Array:
-        """Sample the read noise, independent per pixel.
-
-        Args:
-            key: JAX PRNG key.
-            plan: Frame time and count per band.
-            like: Array of shape ``(W, ...)`` whose layout and dtype the result takes.
-            read: Read noise in electron rms per pixel per frame.
-
-        Returns:
-            Gaussian noise with the variance of ``read_variance``, shape of ``like``.
-        """
-        sigma = jnp.sqrt(self.read_variance(plan, like, read))
-        return sigma * jax.random.normal(key, shape=like.shape, dtype=like.dtype)
-
-
-def _refuse_flags(plan):
-    """Keep flags from the moments and draws of rates, which would ignore them."""
-    if isinstance(plan, FlaggedPlan):
-        raise ValueError("flags need chargedup.integration.IntegratingDetector")
-
 
 class CoaddedReadout(AbstractReadout):
-    """Independent frames summed: Poisson shot, dark, CIC and per-frame read noise.
+    """Independent frames summed: every electron is reported, read noise per frame.
 
-    This is the electron law of ``optixstuff.Detector``, reused as it stands
-    (``coadded_moments`` and ``coadded_draw`` with the read noise switched off),
-    so the two never drift apart. The variance of the charge is F2 times its mean. Read
-    noise adds ``n_frames * read**2``.
-
-    Attributes:
-        aperture_reducible: True; the aperture-rate moments are this law.
+    The variance of the charge is F2 times its mean, and read noise adds
+    ``n_frames * read**2``.
     """
-
-    aperture_reducible: ClassVar[bool] = True
 
     @property
     @override
     def label(self) -> str:
         return "coadded"
-
-    @override
-    def charge_moments(self, rates, plan, *, dark, cic, excess):
-        _refuse_flags(plan)
-        return coadded_moments(rates, plan, dark=dark, cic=cic, read=0.0, excess=excess)
-
-    @override
-    def draw_charge(self, key, rates, plan, *, dark, cic, excess):
-        _refuse_flags(plan)
-        return coadded_draw(
-            key, rates, plan, dark=dark, cic=cic, read=0.0, excess=excess
-        )
 
     @override
     def read_variance(self, plan, like, read):
@@ -328,8 +234,7 @@ class RampReadout(AbstractReadout):
     The law is exact for the model it states: Poisson photo and dark charge, read
     noise independent per read. It omits 1/f noise, nonlinearity, saturation and
     cosmic-ray jumps, and requires zero clock-induced charge and unit excess
-    noise factor because their per-frame variance is not modeled here. Its
-    detector refuses aperture rates (the aperture moments are the co-added law).
+    noise factor because their per-frame variance is not modeled here.
 
     The weights never follow the data or a trial, so the slope is linear in the charge.
     With ``shot_to_read_variance_ratio = 0`` they are the equal weights above, which are
@@ -480,38 +385,6 @@ class RampReadout(AbstractReadout):
             raise ValueError("RampReadout requires zero clock-induced charge")
         if is_concrete(excess) and np.any(np.asarray(excess) != 1.0):
             raise ValueError("RampReadout requires an excess noise factor of one")
-
-    def _times(self, plan: FramePlan, like: Array) -> tuple[Array, Array, Array]:
-        """Detector frame time, integration count and effective time (s), per band."""
-        _refuse_flags(plan)
-        frame_time = (
-            align_offset(plan.frame_time_s.astype(like.dtype), like.shape)
-            / self.frames_per_ramp
-        )
-        count = align_offset(plan.n_frames.astype(like.dtype), like.shape)
-        return frame_time, count, self.effective_frames * frame_time
-
-    @override
-    def charge_moments(self, rates, plan, *, dark, cic, excess):
-        rate = moment_rate(rates) + jnp.asarray(dark)
-        frame_time, count, effective = self._times(plan, rate)
-        mean = rate * effective * count
-        _, shot_term, _ = self._coefficients()
-        variance = (self.effective_frames**2) * shot_term * rate * frame_time * count
-        return mean, variance
-
-    @override
-    def draw_charge(self, key, rates, plan, *, dark, cic, excess):
-        rate = per_pixel_rate(rates) + jnp.asarray(dark)
-        frame_time, count, _ = self._times(plan, rate)
-        coefficients = jnp.asarray(self._coefficients()[0], dtype=rate.dtype)
-        # Integrations are independent, so the increment of a frame summed over
-        # them is Poisson with their total mean.
-        increments = poisson(
-            key, (rate * frame_time * count)[None], coefficients.shape + rate.shape
-        ).astype(rate.dtype)
-        weights = coefficients.reshape(coefficients.shape + (1,) * rate.ndim)
-        return self.effective_frames * jnp.sum(weights * increments, axis=0)
 
     @override
     def read_variance(self, plan, like, read):

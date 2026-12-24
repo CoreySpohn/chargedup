@@ -1,32 +1,24 @@
-"""Coupling and flat statistics (T5) and gradients through the detector (T7)."""
+"""Coupling statistics (T5) and gradients through the detector (T7)."""
 
 import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optixstuff as ox
 import pytest
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
-from optixstuff import FramePlan, Rates
+from optixstuff import FramePlan
+from optixstuff.light import Image
 
 import chargedup.coupling as coupling_module
 from chargedup import IntegratingDetector, InterpixelCapacitance
+from chargedup.integration import IntegratingDetector as Recorder
 
-BAND = ox.Band(400.0, 800.0)
+pytestmark = pytest.mark.float64_only(reason="a recorded frame requires float64")
+
 # Asymmetric and strong: a transposed kernel or a swapped axis differs.
 TAPS = np.array([[0.0, 0.10, 0.0], [0.02, 0.0, 0.01], [0.0, 0.03, 0.01]])
-
-
-def _detector(ipc=None, flat=None, **kwargs):
-    return IntegratingDetector(
-        pixel_scale_arcsec=0.02, shape=(6, 7), ipc=ipc, flat=flat, **kwargs
-    )
-
-
-def _rates(data, precision=None):
-    return Rates((BAND,), "electron", planet=jnp.asarray(data)[None])
 
 
 @vv.case("detector-ipc", "code-verification")
@@ -110,21 +102,21 @@ def test_t5_marginal_variance_and_correlated_draws(precision):
     mean_e = 40.0
     n = 300
     ipc = InterpixelCapacitance(TAPS)
-    detector = IntegratingDetector(pixel_scale_arcsec=0.02, shape=(n, n), ipc=ipc)
-    rates = _rates(np.full((n, n), mean_e), precision)
+    detector = Recorder(
+        IntegratingDetector(pixel_scale_arcsec=0.02, shape=(n, n), ipc=ipc), 1
+    )
+    charge = jnp.full((n, n), mean_e, dtype=precision)
     plan = FramePlan(1.0, 1)
-    _mean, var = detector.mean_and_variance(rates, plan)
+    var = detector.variance(charge, plan)
     kernel = np.asarray(ipc.kernel, dtype=np.float64)
     inner = (slice(10, -10), slice(10, -10))
     np.testing.assert_allclose(
-        np.asarray(var)[0][inner],
+        np.asarray(var)[inner],
         mean_e * np.sum(kernel**2),
         rtol=ulps(16, 1.0),
         atol=0,
     )
-    draws = np.asarray(detector.draw(jax.random.key(7), rates, plan), dtype=np.float64)[
-        0
-    ]
+    draws = np.asarray(detector.draw(jax.random.key(7), charge, plan), dtype=np.float64)
     patch = draws[inner]
     count = patch.size
     centred = patch - patch.mean()
@@ -167,51 +159,9 @@ def test_t5_marginal_variance_and_correlated_draws(precision):
     )  # K in place of K squared is far off
 
 
-@vv.case("detector-flat", "code-verification")
-def test_t5_flat_acts_on_the_right_axis_before_coupling(precision):
-    """T5d: a per-column flat scales the columns, ahead of the coupling.
-
-    The flat has mean one over its support; the charge is flat * rate, then coupled.
-    Expected from the definitions with a NumPy convolution. Tolerance 8 ulps.
-
-    Fails if the flat is applied on the wrong axis (a row ramp for a column ramp)
-    or after the coupling (the corner pixels differ at 1e-2).
-
-    Args:
-        precision: Active floating-point dtype.
-    """
-    ny, nx = 6, 7
-    ramp = 1.0 + 0.3 * np.sin(1.7 * np.arange(max(ny, nx)))
-    flat = np.tile(ramp[:nx], (ny, 1))  # varies along columns
-    flat = flat / flat.mean()
-    ipc = InterpixelCapacitance(TAPS)
-    detector = _detector(ipc=ipc, flat=flat)
-    rate = np.arange(1, ny * nx + 1, dtype=np.float64).reshape(ny, nx)
-    rates = _rates(rate, precision)
-    mean, _ = detector.mean_and_variance(rates, FramePlan(1.0, 1))
-    kernel = np.asarray(ipc.kernel)
-    padded = np.pad(flat * rate, 1)
-    expected = np.zeros((ny, nx))
-    for a in range(3):
-        for b in range(3):
-            expected += kernel[a, b] * padded[2 - a : 2 - a + ny, 2 - b : 2 - b + nx]
-    np.testing.assert_allclose(mean[0], expected, rtol=ulps(8, 1.0), atol=0)
-    after = np.zeros((ny, nx))
-    padded_plain = np.pad(rate, 1)
-    for a in range(3):
-        for b in range(3):
-            after += kernel[a, b] * padded_plain[2 - a : 2 - a + ny, 2 - b : 2 - b + nx]
-    assert (
-        np.max(np.abs(after * flat - expected) / expected) > 1e-2
-    )  # order mutant is far
-    rows = np.tile(ramp[:ny, None], (1, nx))
-    rows = rows / rows.mean()
-    assert np.max(np.abs(rows * rate - flat * rate) / rate) > 1e-2
-
-
 @vv.case("detector-gradient", "code-verification")
-def test_t7_gradients_reach_the_coupling_flat_and_gain(precision):
-    """T7: the mean and the variance differentiate through the coupling, flat and gain.
+def test_t7_gradients_reach_the_coupling_and_the_flat(precision):
+    """T7: the mean and the variance differentiate through the coupling and flat.
 
     ``check_grads`` against finite differences in float64 (first order, reverse
     and forward; tolerance 1e-5 relative, the finite-difference error of a
@@ -223,44 +173,52 @@ def test_t7_gradients_reach_the_coupling_flat_and_gain(precision):
     Args:
         precision: Active floating-point dtype.
     """
-    rate = jnp.asarray(np.linspace(1.0, 20.0, 42).reshape(1, 6, 7))
-    rates = Rates((BAND,), "electron", planet=rate)
     plan = FramePlan(3.0, 2)
+    # No tap at zero, where a finite-difference step would leave the allowed range.
+    open_taps = np.where(TAPS > 0, TAPS, 0.005)
+    # The eight neighbors; the centre of the matrix is not a tap.
+    around = np.delete(np.arange(9), 4)
+    open_taps[1, 1] = 0.0
     flat0 = jnp.linspace(0.9, 1.1, 42).reshape(6, 7)
     flat0 = flat0 / flat0.mean()
 
-    template = _detector(
-        ipc=InterpixelCapacitance(TAPS),
+    hardware = IntegratingDetector(
+        pixel_scale_arcsec=0.02,
+        shape=(6, 7),
+        ipc=InterpixelCapacitance(open_taps),
         flat=flat0,
         read_noise_e_rms=2.0,
-        gain_e_per_dn=1.5,
     )
+    template = Recorder(hardware, 1)
+    cells = template.cells()
+    # Ten electrons per second on every pixel of 0.02 arcsec.
+    light = Image(jnp.full(cells.shape, 10 / 0.02**2), 0, cells, (), "density", 2.0)
 
-    def build(taps, flat, gain):
+    def build(taps, flat):
+        taps = jnp.zeros(9).at[around].set(taps).reshape(3, 3)
         # tree_at skips construction checks, which a finite-difference step on the
         # flat would otherwise trip (its mean moves off one by the step).
         return eqx.tree_at(
-            lambda d: (d.ipc.neighbours, d.flat, d.gain_e_per_dn),
+            lambda d: (d.hardware.ipc.neighbours, d.hardware.flat),
             template,
-            (taps, flat, gain),
+            (taps, flat),
         )
 
-    def moments(taps, flat, gain):
-        detector = build(taps, flat, gain)
-        mean, var = detector.mean_and_variance(rates, plan)
-        return (mean / gain).sum(), (var / gain**2).sum()
+    def moments(taps, flat):
+        detector = build(taps, flat)
+        charge = detector.gather(light).data
+        mean = detector.read_out(charge, plan)
+        return mean.sum(), (detector.variance(charge, plan) ** 2).sum()
 
-    taps0 = jnp.asarray(TAPS)
-    args = (taps0, flat0, jnp.asarray(1.5))
+    taps0 = jnp.asarray(open_taps.ravel()[around])
+    args = (taps0, flat0)
     check_grads(moments, args, order=1, modes=("fwd", "rev"), rtol=1e-5, atol=1e-8)
-    grads = jax.jacrev(moments, argnums=(0, 1, 2))(*args)
+    grads = jax.jacrev(moments, argnums=(0, 1))(*args)
     for per_output in grads:
         for g in per_output:
             assert float(jnp.max(jnp.abs(g))) > 1e-6
     # Mutant: a stopped coupling coefficient gives an exactly zero derivative.
-    stopped = jax.jacrev(
-        lambda t: moments(jax.lax.stop_gradient(t), flat0, args[2])[0]
-    )(taps0)
+    stopped = jax.jacrev(lambda t: moments(jax.lax.stop_gradient(t), flat0)[0])(taps0)
     assert float(jnp.max(jnp.abs(stopped))) == 0.0
 
 

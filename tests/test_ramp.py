@@ -6,10 +6,9 @@ import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optixstuff as ox
 import pytest
 from hwoutils.testing import ulps
-from optixstuff import FramePlan, Rates
+from optixstuff import FramePlan
 
 from chargedup import (
     CoaddedReadout,
@@ -17,19 +16,17 @@ from chargedup import (
     InterpixelCapacitance,
     RampReadout,
 )
+from chargedup.integration import IntegratingDetector as Recorder
 
-BAND = ox.Band(400.0, 800.0)
+pytestmark = pytest.mark.float64_only(reason="a recorded frame requires float64")
+
 FRAME_S = 10.0
 PATTERNS = [(3, 2, 1), (5, 4, 0), (4, 1, 3), (10, 1, 0)]  # groups, frames, drops
 
 
-def _rates(value, shape=(1, 1)):
-    return Rates((BAND,), "electron", planet=jnp.full((1, *shape), value))
-
-
 def _detector(pattern, shape=(1, 1), read=0.0, dark=0.0, ipc=None):
     groups, frames, drops = pattern
-    return IntegratingDetector(
+    hardware = IntegratingDetector(
         pixel_scale_arcsec=0.02,
         shape=shape,
         read_noise_e_rms=read,
@@ -37,6 +34,17 @@ def _detector(pattern, shape=(1, 1), read=0.0, dark=0.0, ipc=None):
         ipc=ipc,
         readout=RampReadout(groups, frames, drops),
     )
+    return Recorder(hardware, 1)
+
+
+def _charge(rate, plan, shape=(1, 1)):
+    """Electrons a steady rate leaves in the live time of the plan."""
+    return jnp.broadcast_to(rate, shape) * plan.live_time_s
+
+
+def _moments(detector, rate, plan):
+    charge = _charge(rate, plan, detector.grid.shape)
+    return detector.read_out(charge, plan), detector.variance(charge, plan)
 
 
 def _plan(pattern, n_int=1):
@@ -94,8 +102,9 @@ def test_t8_slope_law_equals_the_group_covariance_oracle(precision, pattern, n_i
     rate, read = 2.5, 3.0
     shot, read_term, effective = _oracle(pattern)
     detector = _detector(pattern, read=read)
-    mean, var = detector.mean_and_variance(_rates(rate), _plan(pattern, n_int))
-    span = _plan(pattern, n_int).live_time_s * detector.effective_time_fraction
+    mean, var = _moments(detector, rate, _plan(pattern, n_int))
+    reported = detector.hardware.readout.effective_time_fraction
+    span = _plan(pattern, n_int).live_time_s * reported
     np.testing.assert_allclose(mean / span, rate, rtol=ulps(64, 1.0), atol=0)
     expected_var = n_int * effective**2 * (rate * shot + read**2 * read_term)
     np.testing.assert_allclose(
@@ -128,7 +137,7 @@ def test_t8_single_frame_groups_reduce_to_the_published_closed_forms(precision, 
     pattern = (groups, 1, 0)
     rate, read = 4.0, 2.0
     detector = _detector(pattern, read=read)
-    _mean, var = detector.mean_and_variance(_rates(rate), _plan(pattern))
+    _mean, var = _moments(detector, rate, _plan(pattern))
     t = FRAME_S
     effective = (groups - 1) * t
     photon = rate * 6 * (groups**2 + 1) / (5 * groups * (groups + 1) * (groups - 1) * t)
@@ -160,9 +169,10 @@ CASES = {
 
 
 @eqx.filter_jit
-def _ramp_exposure(detector, key, rates, plan):
+def _ramp_exposure(detector, key, charge, plan):
     """Share the same ramp program across signal and read noise levels."""
-    return detector.mean_and_variance(rates, plan), detector.draw(key, rates, plan)
+    moments = detector.read_out(charge, plan), detector.variance(charge, plan)
+    return moments, detector.draw(key, charge, plan)
 
 
 @vv.case("detector-ramp", "code-verification")
@@ -196,12 +206,12 @@ def test_t8_draws_follow_the_law_and_the_mutants_do_not(precision, case, ipc):
     coupling = InterpixelCapacitance(taps) if ipc else None
     detector = _detector(pattern, shape=(n, n), read=read, ipc=coupling)
     plan = _plan(pattern)
-    rates = _rates(rate, (n, n))
-    (mean, var), sample = _ramp_exposure(detector, jax.random.key(11), rates, plan)
-    draws = np.asarray(sample, dtype=np.float64)[0]
+    charge = _charge(rate, plan, (n, n))
+    (mean, var), sample = _ramp_exposure(detector, jax.random.key(11), charge, plan)
+    draws = np.asarray(sample, dtype=np.float64)
     inner = (slice(5, -5), slice(5, -5)) if ipc else (slice(None), slice(None))
     patch = draws[inner]
-    mean_law, var_law = float(mean[0, 100, 100]), float(var[0, 100, 100])
+    mean_law, var_law = float(mean[100, 100]), float(var[100, 100])
     assert abs(patch.mean() - mean_law) < 5 * np.sqrt(var_law / patch.size)
     band = _sample_band(patch, var_law)
     assert abs(patch.var() / var_law - 1) < band
@@ -231,14 +241,17 @@ def test_t8_draws_follow_the_law_and_the_mutants_do_not(precision, case, ipc):
         assert abs(patch.var() / mutant_var - 1) > band
 
     # Mutant 2: the co-added law of the same plan.
-    coadded = IntegratingDetector(
-        pixel_scale_arcsec=0.02,
-        shape=(1, 1),
-        read_noise_e_rms=read,
-        readout=CoaddedReadout(),
+    coadded = Recorder(
+        IntegratingDetector(
+            pixel_scale_arcsec=0.02,
+            shape=(1, 1),
+            read_noise_e_rms=read,
+            readout=CoaddedReadout(),
+        ),
+        1,
     )
-    _m, coadded_var = coadded.mean_and_variance(_rates(rate), plan)
-    assert abs(patch.var() / float(coadded_var[0, 0, 0]) - 1) > band
+    _m, coadded_var = _moments(coadded, rate, plan)
+    assert abs(patch.var() / float(coadded_var[0, 0]) - 1) > band
 
 
 @vv.case("detector-ramp", "code-verification")
@@ -252,71 +265,31 @@ def test_high_count_ramp_draw_moments():
     shape = (200, 200)
     mean = 1e7
     detector = _detector(pattern, shape=shape)
-    rates = _rates(mean / FRAME_S, shape)
-    _, sample = _ramp_exposure(detector, jax.random.key(0), rates, _plan(pattern))
+    plan = _plan(pattern)
+    charge = _charge(mean / plan.live_time_s, plan, shape)
+    mean = mean * detector.hardware.readout.effective_time_fraction
+    _, sample = _ramp_exposure(detector, jax.random.key(0), charge, plan)
     draws = np.asarray(sample, dtype=np.float64)
     assert abs(draws.mean() - mean) < 5 * np.sqrt(mean / draws.size)
     assert abs(draws.var(ddof=1) / mean - 1) < _sample_band(draws, mean)
 
 
-@vv.case("detector-ramp", "code-verification")
-def test_t8_bands_integrations_and_dark_current_align(precision):
-    """T8d: per-band plans, integration counts and dark current enter as stated.
+def test_dark_current_enters_as_light_does():
+    """Fails if the dark current is added to the variance as a constant.
 
-    Two bands with different ramp durations and integration counts must equal two
-    single-band evaluations; dark current adds to the rate (mean and shot term)
-    and nothing else. Tolerance: 16 rounding operations.
-
-    Fails if the band axis of the plan is misaligned (the bands swap) or the dark
-    current is added to the variance as a constant.
-
-    Args:
-        precision: Active floating-point dtype.
+    A dark current of 0.7 e/s beside 3 e/s of light gives the mean and the
+    variance of 3.7 e/s. Tolerance: 16 rounding operations.
     """
     pattern = (5, 2, 0)
-    detector = _detector(pattern, read=4.0, dark=0.7)
-    two = Rates(
-        (BAND, ox.Band(800.0, 900.0)), "electron", planet=jnp.array([[[3.0]], [[9.0]]])
-    )
-    plan = FramePlan(jnp.array([FRAME_S * 10, FRAME_S * 20]), jnp.array([1, 4]))
-    mean, var = detector.mean_and_variance(two, plan)
-    for b, (rate, duration, n_int) in enumerate([(3.0, 10, 1), (9.0, 20, 4)]):
-        m1, v1 = detector.mean_and_variance(
-            _rates(rate), FramePlan(FRAME_S * duration, n_int)
-        )
-        np.testing.assert_allclose(
-            np.asarray(mean[b]), np.asarray(m1[0]), rtol=ulps(16, 1.0)
-        )
-        np.testing.assert_allclose(
-            np.asarray(var[b]), np.asarray(v1[0]), rtol=ulps(16, 1.0)
-        )
-    # Dark current equals the same rate in the photocharge.
-    same = _detector(pattern, read=4.0)
-    m2, v2 = same.mean_and_variance(_rates(3.7), FramePlan(FRAME_S * 10, 1))
-    m3, v3 = detector.mean_and_variance(_rates(3.0), FramePlan(FRAME_S * 10, 1))
-    np.testing.assert_allclose(np.asarray(m3), np.asarray(m2), rtol=ulps(16, 1.0))
-    np.testing.assert_allclose(np.asarray(v3), np.asarray(v2), rtol=ulps(16, 1.0))
-    # A source rounding left negative (5e-5 of the peak, inside the floor) is
-    # floored before dark current is added, by the detector and by the readout
-    # on its own: the draw equals that of a zero source, and the pixel still
-    # collects its dark charge. Flooring source plus dark instead draws zero.
     plan = _plan(pattern)
-    key = jax.random.key(3)
-    negative = Rates((BAND,), "electron", planet=jnp.array([[[1e6, -50.0]]]))
-    zero = Rates((BAND,), "electron", planet=jnp.array([[[1e6, 0.0]]]))
-    lit = _detector(pattern, shape=(1, 2), dark=50.0)
-    noise = dict(dark=50.0, cic=0.0, excess=1.0)
-    for draw in (
-        lambda rates: lit.draw(key, rates, plan),
-        lambda rates: lit.readout.draw_charge(key, rates, plan, **noise),
-    ):
-        drawn = np.asarray(draw(negative))
-        np.testing.assert_array_equal(drawn, np.asarray(draw(zero)))
-        assert drawn[..., 1] != 0.0
+    dark = _moments(_detector(pattern, read=4.0, dark=0.7), 3.0, plan)
+    light = _moments(_detector(pattern, read=4.0), 3.7, plan)
+    for found, wanted in zip(dark, light, strict=True):
+        np.testing.assert_allclose(found, wanted, rtol=ulps(16, 1.0))
 
 
 def test_ramp_refuses_what_it_does_not_model(precision):
-    """The pattern, CIC, excess noise and aperture rates are refused loudly.
+    """The pattern, CIC and excess noise are refused loudly.
 
     Args:
         precision: Active floating-point dtype.
@@ -341,20 +314,6 @@ def test_ramp_refuses_what_it_does_not_model(precision):
             excess_noise_factor_sq=1.2,
             readout=RampReadout(3),
         )
-    aperture = Rates((BAND,), "electron", planet=jnp.ones((1,)), n_pix=1)
-    ramp = _detector((3, 1, 0))
-    # Fails if the ramp silently clips a source below the rate floor.
-    with pytest.raises(eqx.EquinoxRuntimeError, match="band rate is negative"):
-        ramp.draw(jax.random.key(0), _rates(-1.0), _plan((3, 1, 0))).block_until_ready()
-    assert not ramp.aperture_reducible
-    with pytest.raises(ValueError, match="aperture_reducible"):
-        ox.exposure_time(
-            aperture,
-            ramp,
-            7.0,
-            frame_time_s=30.0,
-            post_processing=ox.PostProcessing(background_variance_factor=1.0),
-        )
 
 
 @vv.case("detector-ramp", "code-verification")
@@ -375,8 +334,8 @@ def test_t8_gradient_of_the_law_in_rate(precision):
     plan = _plan(pattern)
 
     def moments(rate):
-        mean, var = detector.mean_and_variance(_rates(rate), plan)
-        return mean[0, 0, 0], var[0, 0, 0]
+        mean, var = _moments(detector, rate, plan)
+        return mean[0, 0], var[0, 0]
 
     rate = jnp.asarray(5.0)
     d_mean, d_var = (

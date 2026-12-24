@@ -1,34 +1,28 @@
 # chargedup
 
 Detector physics for coronagraph simulation: pixel response, inter-pixel capacitance, flat
-field, gain and readout, built on the `AbstractDetector` contract from optixstuff.
+field, gain and readout.
 
-## Detector laws
+## The hardware and the laws
 
-- `IntegratingDetector` returns electrons. It applies the flat before inter-pixel
-  capacitance (IPC) and adds read noise after coupling. Choose `CoaddedReadout`
-  for whole frames or `RampReadout` for a fitted slope. The Gaussian score uses
-  marginal variances. Simulated draws include correlations between neighbors.
-- `OffsetNoiseDetector` returns a single band in electrons per second. It uses
-  a recorded ramp plan and a joint Gaussian law for shared read offsets.
+`IntegratingDetector` holds the pixels and the electronics: size, quantum
+efficiency, dark current, clock-induced charge, read noise, response,
+inter-pixel capacitance (IPC), flat, gain and the readout, `CoaddedReadout` for
+whole frames or `RampReadout` for a fitted slope. It computes nothing about a
+frame.
+
+- `chargedup.integration.IntegratingDetector` reads electrons from the light:
+  `gather` integrates it over the pixels and applies the flat, `read_out` and
+  `variance` give the recorded pixels, `law` the Gaussian law of one read with
+  the covariance of coupled neighbours, and `draw` a sample. Read noise is added
+  after the coupling.
 - `chargedup.counting.CountingDetector` counts frames in which the amplified signal
   plus read noise strictly exceeds the output threshold. Counts require float64, and
   the light must not change between the frames of a plan. Its
   `best_frame_time_s` gives the frame time for a rate of electrons.
 
-## Pixel rates and masks
-
-A band vector supplied to `draw` represents uniform illumination. Each pixel
-gets its own sample on the detector grid, with shape `(band, row, column)`.
-Image offsets must fit that grid. A band vector offset always indexes bands.
-
-Counting, uncoupled charge and additive read offsets need rates only at scored
-pixels. IPC also needs every input that can send charge to a scored pixel.
-The detector uses those inputs to set the rate floor. A missing or nonfinite
-required input invalidates the affected outputs. When fitting an IPC kernel,
-pass `fitted_taps` to `InterpixelCapacitance` as a boolean mask matching the
-neighbor coefficients. Mark each free tap so its input contributes to the
-derivative even at zero coupling. Fixed kernels use just their nonzero taps.
+When fitting an IPC kernel, pass `fitted_taps` to `InterpixelCapacitance` as a
+boolean mask matching the neighbor coefficients.
 
 ## API Reference
 
