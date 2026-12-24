@@ -187,15 +187,18 @@ def test_counts_of_long_and_bright_exposures():
     """Fails if a sum of logs cancels, or a chance next to 0 or 1 loses its slope.
 
     An ideal register at half occupancy, log 2 electrons: the chances of 2000 frames sum
-    to one, and the middle of 1e18 frames has the height of its normal limit. At 100
-    electrons a miss has the chance exp(-100), and a rate of 1e-300 is a hit of 1e-300.
+    to one, and 1e18 frames have their normal limit in the middle and beside it. At 40
+    electrons a miss has the chance exp(-40), and a rate of 1e-300 is a hit of 1e-300.
     """
     half = lambda n: CountingLaw([math.log(2)], 0, n, 1.0, 0.0, 0.0)  # noqa: E731
     law = half(2000.0)
     chance = jax.vmap(lambda k: jnp.exp(law.log_prob(k[None])))(jnp.arange(2001.0))
     np.testing.assert_allclose(chance.sum(), 1, rtol=1e-12)
-    top = half(1e18).log_prob(jnp.array([5e17]))
-    np.testing.assert_allclose(top, -0.5 * math.log(math.pi * 1e18 / 2), rtol=1e-6)
+    long = half(1e18)
+    for sigmas in (-1.0, 0.0, 3.0):
+        height = long.log_prob(jnp.array([5e17 + sigmas * 5e8]))
+        normal = -0.5 * math.log(math.pi * 1e18 / 2) - sigmas**2 / 2
+        np.testing.assert_allclose(height, normal, rtol=1e-6)
     hit, miss, failed = count_logs(jnp.array([1e-300, 40.0]), 0.0, 0.0, 64, 48, 1e-9)
     assert not np.any(failed)
     np.testing.assert_allclose(hit, [math.log(1e-300), -math.exp(-40)], rtol=1e-14)
