@@ -138,6 +138,49 @@ def test_sinc_spot(samples, cutoff, limit):
 
 
 @vv.case("detector-pixel-scale", "code-verification")
+@pytest.mark.parametrize(
+    ("samples", "whole", "part"), [(1, 0.03, 0.6), (2, 1e-6, 0.04), (3, 1e-9, 0.02)]
+)
+def test_a_dark_hole_beside_bright_light(samples, whole, part):
+    """Fails if bright light far from a pixel rings in it, or a mark misses its width.
+
+    A hole with a light of one, and up to 200 around it, that varies almost as fast as
+    one sample per pixel allows, on an even number of samples. ``whole`` is the largest
+    error of the pixels in the hole, against Gauss-Legendre integrals. Without the wave
+    at the Nyquist frequency it was 0.5 at one sample per pixel, at any distance from
+    the bright light. Then the light beyond nine pixels from the middle is lost, and
+    holds zero. The first pixel beside it is marked and no other, and ``part`` is the
+    largest error of the rest.
+    """
+    d = IntegratingDetector(Hardware(pixel_scale_arcsec=PIXEL, shape=(5, 44)), samples)
+    grid = d.cells()
+    x = np.asarray(grid.coordinates().x) / PIXEL
+    at = np.arange(44) - 21.5
+    hole, cutoff = abs(at) < 9, (0.4 + 2 / 43) / PIXEL
+
+    def light(x):
+        ripple = 1 + np.cos(2 * np.pi * (0.4 * x + 0.2))
+        return 1 + 100 * np.sin(np.pi * x / 43) ** 4 * ripple
+
+    nodes, weights = np.polynomial.legendre.leggauss(12)
+    true = light(at[:, None] + nodes / 2) @ weights / 2
+
+    def seen(values, words):
+        image = d.gather(Image(jnp.asarray(values), words, grid, (), "density", cutoff))
+        return np.asarray(image.data)[2] / PIXEL**2, np.asarray(image.status)[2]
+
+    data, words = seen(light(x), 0)
+    assert not words.any()
+    np.testing.assert_allclose(data[hole], true[hole], rtol=0, atol=whole)
+    known = abs(x) < 9
+    data, words = seen(
+        np.where(known, light(x), 0.0), jnp.where(known, 0, PIXEL_UNKNOWN)
+    )
+    np.testing.assert_array_equal(words == 0, abs(at) < 8)
+    np.testing.assert_allclose(data[words == 0], true[words == 0], rtol=0, atol=part)
+
+
+@vv.case("detector-pixel-scale", "code-verification")
 def test_sampling_and_status():
     """Fails if a total or aliased density is integrated, or bits cross axes.
 
@@ -147,10 +190,11 @@ def test_sampling_and_status():
     d = _detector(ipc=InterpixelCapacitance([[0.2, 0, 0.1]]))
     assert d.margin_px == 2
     grid = d.cells()
-    # A lost subpixel five native pixels before the first row and column
-    # reaches exactly the first two rows and columns (two plus four).
+    # A lost subpixel two native pixels before the first row and column
+    # reaches exactly the first two rows and columns (two plus one).
+    # One in the first pixel reaches three further.
     start = (grid.shape[0] - 2 * SHAPE[0]) // 2
-    i = start - 10
+    i = start - 4
     data = jnp.ones((3, *grid.shape)).at[0, i, i + 1].set(jnp.nan)
     words = jnp.zeros_like(data, dtype=jnp.int32)
     words = words.at[0, i, i + 1].set(PIXEL_UNKNOWN)
@@ -159,7 +203,7 @@ def test_sampling_and_status():
     light = Image(data, words, grid, ("node",), "density", 6.0)
     expected = np.zeros((3, *SHAPE), dtype=np.int32)
     expected[0, :2, :2] = PIXEL_UNKNOWN | NONFINITE
-    expected[1] = SOURCE_LEFT_OUT
+    expected[1, :, :4] = SOURCE_LEFT_OUT
     expected[2, :2, :2] = PIXEL_UNKNOWN
     for frame in (d.gather(light), eqx.filter_jit(d.gather)(light)):
         np.testing.assert_array_equal(frame.status, expected)
