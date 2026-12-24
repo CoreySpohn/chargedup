@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.status import SATURATED
+from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff import FramePlan
 from optixstuff.light import Image
@@ -187,6 +188,87 @@ def test_generalized_least_squares(pattern, ratio):
     np.testing.assert_allclose(
         noise.variance[0, 0], detector.noise(charge, plain).variance[0, 0], rtol=1e-12
     )
+
+
+def _dense_differences(readout, kept):
+    """Fit one slope over all ramps with a dense solve for each pixel.
+
+    Returns the weights on the charge of each frame and on the read noise of each group,
+    with the axes (integration, y, x, frame or group).
+    """
+    groups, averaged = readout.n_groups, readout.n_frames_per_group
+    step = averaged + readout.n_drops
+    reads = np.zeros((groups, readout.frames_per_ramp))
+    for g in range(groups):
+        reads[g, g * step : g * step + averaged] = 1 / averaged
+    # The charge of a frame enters that read and every later one.
+    light = np.diff(np.cumsum(reads[:, ::-1], axis=1)[:, ::-1], axis=0)
+    read = np.diff(np.eye(groups), axis=0) / np.sqrt(averaged)
+    covariance = readout.shot_to_read_variance_ratio * light @ light.T + read @ read.T
+    kept = np.moveaxis(np.asarray(kept), 1, -1)
+    both = kept[..., None] & kept[..., None, :]
+    covariance = np.where(both, covariance, np.eye(groups - 1))
+    weights = np.linalg.solve(covariance, kept[..., None].astype(float))[..., 0]
+    span = step * weights.sum((0, -1))
+    weights = weights / np.where(span > 0, span, np.nan)[..., None]
+    return weights @ light, weights @ read
+
+
+@vv.case("detector-ramp", "code-verification")
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        (2, 1, 0, 0.0),
+        (3, 4, 1, 0.3),
+        (6, 2, 3, 30.0),
+        (16, 8, 1, 1e-3),
+        (40, 4, 0, 1e4),
+    ],
+)
+def test_flagged_slopes_equal_a_dense_solve(pattern):
+    """Fails if stretches of a ramp are found, weighted or joined in another way.
+
+    Seed 0, two ramps on 20 by 20 pixels: 5 percent of the groups are bad, 8 percent
+    follow a jump, half of the ramps are full from some group on, and one pixel has
+    nothing left. Weights and variances agree to 1e-14 with a solve for each pixel. In
+    32 bits they agree to 1e-6.
+    """
+    rng = np.random.default_rng(0)
+    readout = RampReadout(*pattern)
+    lead = (RAMPS, readout.n_groups, 20, 20)
+    full = rng.integers(1, 2 * readout.n_groups, (RAMPS, 1, 20, 20))
+    bad = (rng.random(lead) < 0.05) | (np.arange(lead[1])[:, None, None] >= full)
+    bad[:, :, 0, 0] = True
+    jump = rng.random(lead) < 0.08
+
+    def fit(bad, jump):
+        plan = FlaggedPlan(1.0, bad, jump)
+        read = readout.read_variance(plan, plan.frame_time_s, 1.0)
+        return (
+            *readout.interval_weights(plan),
+            readout.variance_per_electron(plan),
+            read,
+        )
+
+    light, read = _dense_differences(readout, FlaggedPlan(1.0, bad, jump).kept)
+    shot = (light**2).sum((0, -1))
+    frames = readout.frames_per_ramp
+    scale = RAMPS * readout.effective_frames**2
+    expected = (
+        np.moveaxis(light, -1, 1) * RAMPS * frames,
+        np.moveaxis(light**2, -1, 1) * RAMPS * frames / shot,
+        scale * shot / frames,
+        scale * RAMPS * (read**2).sum((0, -1)),
+    )
+    assert np.isnan(shot[0, 0])
+    assert np.isfinite(shot).any()
+    with jax.enable_x64(False):
+        single = eqx.filter_jit(fit)(bad, jump)
+    double = eqx.filter_jit(fit)(bad, jump)
+    for values, tolerance in ((double, ulps(45, 1.0)), (single, 1e-6)):
+        for value, wanted in zip(values, expected, strict=True):
+            peak = np.nanmax(wanted)
+            np.testing.assert_allclose(value, wanted, rtol=0, atol=tolerance * peak)
 
 
 @vv.case("detector-ramp", "code-verification")

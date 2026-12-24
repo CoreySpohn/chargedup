@@ -116,42 +116,32 @@ def test_t8_slope_law_equals_the_group_covariance_oracle(precision, pattern, n_i
 
 
 @vv.case("detector-ramp", "code-verification")
-@pytest.mark.parametrize("groups", [2, 3, 5, 10])
-def test_t8_single_frame_groups_reduce_to_the_published_closed_forms(precision, groups):
-    """T8b: one frame per group and no drops give the standard closed forms.
+@pytest.mark.parametrize("pattern", [(2, 1, 0), (10, 1, 0), (5, 4, 1), (10, 8, 12)])
+def test_t8_clean_ramps_have_the_published_closed_forms(precision, pattern):
+    """T8b: the variance without flags is that of the published closed forms.
 
-    Slope variance with ``n`` groups at group time ``t``: photon
-    ``r * 6 (n**2 + 1) / (5 n (n + 1) (n - 1) t)`` and read
-    ``12 sigma**2 / (n (n**2 - 1) t**2)`` (Rauscher et al. 2007; Robberto 2009).
-    Two groups are correlated double sampling: read variance ``2 sigma**2 / t**2``
-    and photon variance ``r / t``. Tolerance: 64 rounding operations.
+    The noise of ``n`` groups of ``m`` averaged frames, at group time ``t_g`` and frame
+    time ``t``, over the time between the first and the last group: photon
+    ``r (n - 1) / (n (n + 1)) (6 (n**2 + 1) t_g / 5 - 2 (m**2 - 1) t / m)`` (Rauscher et
+    al. 2007, with the erratum of 2010) and read ``12 read**2 (n - 1) / (m n (n + 1))``
+    (also Robberto 2009). The last pattern is DEEP8 of NIRCam. Tolerance: 64 rounding
+    operations.
 
-    Fails with the co-added law (read variance ``n sigma**2`` of integrated
-    electrons, photon variance equal to the mean), which is checked against the
-    same numbers in ``test_t8_the_coadded_law_and_the_dropped_covariance_are_wrong``.
+    Fails if neighboring differences share no group, or if the read noise of a skipped
+    frame is averaged in: with ``m (m + drops)`` in place of ``m**2`` nothing agrees.
 
     Args:
         precision: Active floating-point dtype.
-        groups: Number of groups.
+        pattern: Groups, frames per group and drops between groups.
     """
-    pattern = (groups, 1, 0)
+    n, m, drops = pattern
     rate, read = 4.0, 2.0
-    detector = _detector(pattern, read=read)
-    _mean, var = _moments(detector, rate, _plan(pattern))
-    t = FRAME_S
-    effective = (groups - 1) * t
-    photon = rate * 6 * (groups**2 + 1) / (5 * groups * (groups + 1) * (groups - 1) * t)
-    readout = 12 * read**2 / (groups * (groups**2 - 1) * t**2)
-    np.testing.assert_allclose(
-        np.asarray(var), effective**2 * (photon + readout), rtol=ulps(64, 1.0), atol=0
-    )
-    if groups == 2:
-        np.testing.assert_allclose(
-            effective**2 * photon, rate * effective, rtol=ulps(8, 1.0)
-        )
-        np.testing.assert_allclose(
-            effective**2 * readout, 2 * read**2, rtol=ulps(8, 1.0)
-        )
+    _mean, var = _moments(_detector(pattern, read=read), rate, _plan(pattern))
+    share = (n - 1) / (n * (n + 1))
+    between = 6 * (n**2 + 1) * (m + drops) * FRAME_S / 5
+    photon = rate * share * (between - 2 * (m**2 - 1) * FRAME_S / m)
+    expected = photon + 12 * read**2 * share / m
+    np.testing.assert_allclose(np.asarray(var), expected, rtol=ulps(64, 1.0), atol=0)
 
 
 def _sample_band(draws, expected_var):
