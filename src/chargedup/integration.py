@@ -256,8 +256,6 @@ class AbstractPixelArray(AbstractDetector):
             raise ValueError("window must lie inside the hardware array")
         if h.survival_fraction.ndim:
             raise ValueError("one detector needs a scalar survival fraction")
-        if h.registration_mas is not None:
-            raise ValueError("apply registration as a pose when sampling the light")
         if self.oversample < 1:
             raise ValueError("oversample must be positive")
         if h.flat is not None and h.flat.shape != h.shape:
