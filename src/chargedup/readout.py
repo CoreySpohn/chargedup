@@ -326,8 +326,10 @@ class RampReadout(AbstractReadout):
     119, 768; Robberto 2009, JWST-STScI-001721), which the tests check.
 
     The law is exact for the model it states: Poisson photo and dark charge, read
-    noise independent per read. It omits 1/f noise, nonlinearity, saturation and
-    cosmic-ray jumps, and requires zero clock-induced charge and unit excess
+    noise independent per read. It omits 1/f noise, nonlinearity and cosmic-ray jumps.
+    A pixel that fills up before the last read has no value with a ``full_well_e`` of
+    the detector, unless a ``FlaggedPlan`` leaves out its full groups. The law requires
+    zero clock-induced charge and unit excess
     noise factor because their per-frame variance is not modeled here. Its
     detector refuses aperture rates (the aperture moments are the co-added law).
 
@@ -436,6 +438,22 @@ class RampReadout(AbstractReadout):
         light, _ = self._flagged(plan)
         shot_term = len(plan.kept) * jnp.sum(light**2, (0, -1))
         return self.effective_frames**2 * shot_term / self.frames_per_ramp
+
+    def used_fraction(self, plan: FlaggedPlan) -> Array:
+        """Return how far into its ramps each pixel is used.
+
+        Args:
+            plan: Schedule of the ramps, with their flags.
+
+        Returns:
+            Time from the reset to the end of the last group that enters a slope, in
+            the ramp that is used the longest, over the time of a whole ramp. Shape
+            ``(ny, nx)``, and 0 for a pixel without any slope.
+        """
+        ends = jnp.arange(1, self.n_groups) * (self.n_frames_per_group + self.n_drops)
+        ends = (ends + self.n_frames_per_group) / self.frames_per_ramp
+        used = jnp.any(plan.kept, axis=0)
+        return jnp.max(jnp.where(used, ends[:, None, None], 0.0), axis=0)
 
     def interval_weights(self, plan: FramePlan) -> Array:
         """Weights that turn the charge of a changing source into that of a steady one.

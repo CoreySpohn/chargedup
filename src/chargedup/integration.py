@@ -24,6 +24,7 @@ from hwoutils.status import (
     INVALID_SETTING,
     NO_SLOPE,
     NONFINITE,
+    SATURATED,
     as_status,
     is_unknown,
 )
@@ -290,9 +291,12 @@ class AbstractPixelArray(AbstractDetector):
             h.clock_induced_charge_e_per_pixel_frame,
             h.read_noise_e_rms,
             h.excess_noise_factor_sq,
+            h.full_well_e,
         ):
-            if value.shape not in ((), h.shape):
-                raise ValueError("noise parameters must be scalar or native maps")
+            if value is not None and value.shape not in ((), h.shape):
+                raise ValueError(
+                    "noise parameters and full_well_e must be scalar or native maps"
+                )
 
     @property
     def grid(self) -> PixelGrid:
@@ -549,6 +553,8 @@ class AbstractPixelArray(AbstractDetector):
             (h.excess_noise_factor_sq, 1.0, math.inf if free_excess else 1.0),
             (h.survival_fraction, 0.0, 1.0),
         ]
+        if h.full_well_e is not None:
+            ranges.append((h.full_well_e, 0.0, math.inf))
         if h.flat is not None:
             ranges.append((h.flat, jnp.finfo(h.flat.dtype).tiny, math.inf))
         if h.ipc is not None:
@@ -559,6 +565,45 @@ class AbstractPixelArray(AbstractDetector):
         ]
         word = jnp.where(jnp.all(jnp.stack(good)), 0, INVALID_SETTING)
         return word.astype(jnp.int32)
+
+    def _well_status(self, electrons, plan):
+        """Mark the recorded pixels that fill up, or are coupled to one that does.
+
+        ``electrons`` is all that a pixel of charge_grid collects in the plan. The mean
+        of a frame decides, and not its scatter. A ramp collects up to its last read.
+        Where the flags of a plan leave out its later groups, it collects up to the last
+        group that is used, so a pixel whose full groups are flagged keeps the slope of
+        the others.
+        """
+        h = self.hardware
+        if h.full_well_e is None:
+            return jnp.int32(0)
+        frames = jnp.where(plan.n_frames > 0, plan.n_frames, 1)
+        well = self._window(h.full_well_e, self._reach)
+        # Beyond the array there is neither charge nor a well.
+        filled = electrons / frames / jnp.where(well > 0, well, 1.0)
+        if h.ipc is not None:
+            size = 2 * h._ipc_reach() + 1
+            filled = jax.lax.reduce_window(
+                filled, -jnp.inf, jax.lax.max, (size, size), (1, 1), "SAME"
+            )
+        filled = self.recorded(filled)
+        if isinstance(plan, FlaggedPlan):
+            filled = filled * h.readout.used_fraction(plan)
+        return jnp.where(filled > 1, SATURATED, 0).astype(jnp.int32)
+
+    def recorded(self, value: ArrayLike) -> ArrayLike:
+        """Cut the recorded pixels out of a map on charge_grid.
+
+        Args:
+            value: A map on ``charge_grid``.
+
+        Returns:
+            Its values at the pixels of ``grid``.
+        """
+        r = self._reach
+        ny, nx = self.grid.shape
+        return value[r : r + ny, r : r + nx]
 
     def _used_weights(self, weights, known):
         """Check aperture weights, and make those of an unknown pixel NaN if used."""
@@ -612,19 +657,6 @@ class IntegratingDetector(AbstractPixelArray):
             return total
         return self.recorded(ipc.couple(self._on_array(total)))
 
-    def recorded(self, value: ArrayLike) -> ArrayLike:
-        """Cut the recorded pixels out of a map on charge_grid.
-
-        Args:
-            value: A map on ``charge_grid``.
-
-        Returns:
-            Its values at the pixels of ``grid``.
-        """
-        r = self._reach
-        ny, nx = self.grid.shape
-        return value[r : r + ny, r : r + nx]
-
     def _mean(self, charge, plan):
         self._check_charge(charge)
         reported = self.hardware.readout.effective_time_fraction
@@ -636,7 +668,8 @@ class IntegratingDetector(AbstractPixelArray):
         words = jnp.where(jnp.isfinite(self._mean(charge, plan)), 0, NONFINITE)
         if isinstance(plan, FlaggedPlan):
             words |= jnp.where(jnp.any(plan.kept, axis=(0, 1)), 0, NO_SLOPE)
-        return words.astype(jnp.int32) | self._settings_status()
+        filled = self._well_status(self._collected(charge, plan), plan)
+        return words.astype(jnp.int32) | filled | self._settings_status()
 
     @override
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
