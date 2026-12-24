@@ -66,6 +66,9 @@ class IntegratingDetector(eqx.Module):
             construction-time ``flat_support``, or None for a unit flat.
         gain_e_per_dn: Electrons per data count, a positive scalar leaf.
         readout: Law of the integrated charge and read noise.
+        full_well_e: Electrons that a pixel holds from one reset to the next, a scalar
+            or a map, or None for a pixel that never fills up. The status of a fuller
+            pixel, and of those it is coupled to, is ``SATURATED``.
     """
 
     pixel_scale_arcsec: float = eqx.field(static=True)
@@ -83,6 +86,7 @@ class IntegratingDetector(eqx.Module):
     flat: Array | None
     gain_e_per_dn: Array
     readout: AbstractReadout
+    full_well_e: Array | None
     _qe: Array | None
     _qe_curve: SpectralResponse | None
 
@@ -107,6 +111,7 @@ class IntegratingDetector(eqx.Module):
         flat_support: ArrayLike | None = None,
         gain_e_per_dn: ArrayLike = 1.0,
         readout: AbstractReadout | None = None,
+        full_well_e: ArrayLike | None = None,
     ):
         """Create the detector.
 
@@ -131,6 +136,11 @@ class IntegratingDetector(eqx.Module):
                 over, checked here and not stored; defaults to every pixel.
             gain_e_per_dn: Electrons per data count.
             readout: Readout law; defaults to ``CoaddedReadout``.
+            full_well_e: Electrons that a pixel holds in one frame, before the
+                coupling, or in one ramp. Give the end of the range in which the
+                record is linear, if that is known. In front of a multiplying register
+                take the limit of the register over its gain, if that is less. None
+                says that no pixel fills up.
         """
         self.pixel_scale_arcsec = float(pixel_scale_arcsec)
         self.shape = shape
@@ -157,6 +167,7 @@ class IntegratingDetector(eqx.Module):
             _require_flat(self.flat, flat_support)
         self.gain_e_per_dn = as_float_leaf(gain_e_per_dn)
         self.readout = CoaddedReadout() if readout is None else readout
+        self.full_well_e = None if full_well_e is None else as_float_leaf(full_well_e)
 
     def __check_init__(self):
         """Validate the geometry, the noise, the response, the gain and the readout.
@@ -190,6 +201,8 @@ class IntegratingDetector(eqx.Module):
                 "gain_e_per_dn must be a scalar: a gain per amplifier has no model yet"
             )
         require_range("gain_e_per_dn", self.gain_e_per_dn, 0.0, open_low=True)
+        if self.full_well_e is not None:
+            require_range("full_well_e", self.full_well_e, 0.0, open_low=True)
         self.readout.check_detector(
             cic=self.clock_induced_charge_e_per_pixel_frame,
             excess=self.excess_noise_factor_sq,

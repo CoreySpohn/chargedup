@@ -9,6 +9,7 @@ in electrons per count and the variance by its square.
 import math
 from abc import abstractmethod
 from dataclasses import replace
+from functools import partial
 from operator import index
 from typing import ClassVar, override
 
@@ -23,6 +24,7 @@ from hwoutils.status import (
     INVALID_SETTING,
     NO_SLOPE,
     NONFINITE,
+    SATURATED,
     as_status,
     is_unknown,
 )
@@ -82,6 +84,28 @@ class AbstractDetector(eqx.Module):
     @abstractmethod
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
         """Return mean recorded electrons on grid from the full gathered charge."""
+
+    def push_forward(self, added: Array, charge: Array, plan: FramePlan) -> Array:
+        """Return what a little more charge adds to a record that holds some already.
+
+        This is the tangent of ``read_out`` at ``charge``. ``pull_back`` takes the same
+        tangent the other way, from a weighted sum of the record to the charge. Where
+        the record is linear the charge does not matter. In a detector that counts
+        photons an electron adds the less the fuller its pixel is: half of a count
+        with 0.7 electrons in a frame, and nothing at the light at which each frame
+        counts already.
+
+        Args:
+            added: Electrons that come on top, on the grid of ``gather``.
+            charge: All the charge about which the record is a line, on the same grid.
+            plan: Schedule of the read.
+
+        Returns:
+            What the record on ``grid`` gains, 0 where ``status`` at ``charge`` is
+            unknown.
+        """
+        read = partial(self.read_out, plan=plan)
+        return jax.jvp(read, (charge,), (added,))[1]
 
     @abstractmethod
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
@@ -265,9 +289,12 @@ class AbstractPixelArray(AbstractDetector):
             h.clock_induced_charge_e_per_pixel_frame,
             h.read_noise_e_rms,
             h.excess_noise_factor_sq,
+            h.full_well_e,
         ):
-            if value.shape not in ((), h.shape):
-                raise ValueError("noise parameters must be scalar or native maps")
+            if value is not None and value.shape not in ((), h.shape):
+                raise ValueError(
+                    "noise parameters and full_well_e must be scalar or native maps"
+                )
 
     @property
     def grid(self) -> PixelGrid:
@@ -524,6 +551,8 @@ class AbstractPixelArray(AbstractDetector):
             (h.excess_noise_factor_sq, 1.0, math.inf if free_excess else 1.0),
             (h.survival_fraction, 0.0, 1.0),
         ]
+        if h.full_well_e is not None:
+            ranges.append((h.full_well_e, 0.0, math.inf))
         if h.flat is not None:
             ranges.append((h.flat, jnp.finfo(h.flat.dtype).tiny, math.inf))
         if h.ipc is not None:
@@ -534,6 +563,45 @@ class AbstractPixelArray(AbstractDetector):
         ]
         word = jnp.where(jnp.all(jnp.stack(good)), 0, INVALID_SETTING)
         return word.astype(jnp.int32)
+
+    def _well_status(self, electrons, plan):
+        """Mark the recorded pixels that fill up, or are coupled to one that does.
+
+        ``electrons`` is all that a pixel of charge_grid collects in the plan. The mean
+        of a frame decides, and not its scatter. A ramp collects up to its last read.
+        Where the flags of a plan leave out its later groups, it collects up to the last
+        group that is used, so a pixel whose full groups are flagged keeps the slope of
+        the others.
+        """
+        h = self.hardware
+        if h.full_well_e is None:
+            return jnp.int32(0)
+        frames = jnp.where(plan.n_frames > 0, plan.n_frames, 1)
+        well = self._window(h.full_well_e, self._reach)
+        # Beyond the array there is neither charge nor a well.
+        filled = electrons / frames / jnp.where(well > 0, well, 1.0)
+        if h.ipc is not None:
+            size = 2 * h._ipc_reach() + 1
+            filled = jax.lax.reduce_window(
+                filled, -jnp.inf, jax.lax.max, (size, size), (1, 1), "SAME"
+            )
+        filled = self.recorded(filled)
+        if isinstance(plan, FlaggedPlan):
+            filled = filled * h.readout.used_fraction(plan)
+        return jnp.where(filled > 1, SATURATED, 0).astype(jnp.int32)
+
+    def recorded(self, value: ArrayLike) -> ArrayLike:
+        """Cut the recorded pixels out of a map on charge_grid.
+
+        Args:
+            value: A map on ``charge_grid``.
+
+        Returns:
+            Its values at the pixels of ``grid``.
+        """
+        r = self._reach
+        ny, nx = self.grid.shape
+        return value[r : r + ny, r : r + nx]
 
     def _used_weights(self, weights, known):
         """Check aperture weights, and make those of an unknown pixel NaN if used."""
@@ -587,19 +655,6 @@ class IntegratingDetector(AbstractPixelArray):
             return total
         return self.recorded(ipc.couple(self._on_array(total)))
 
-    def recorded(self, value: ArrayLike) -> ArrayLike:
-        """Cut the recorded pixels out of a map on charge_grid.
-
-        Args:
-            value: A map on ``charge_grid``.
-
-        Returns:
-            Its values at the pixels of ``grid``.
-        """
-        r = self._reach
-        ny, nx = self.grid.shape
-        return value[r : r + ny, r : r + nx]
-
     def _mean(self, charge, plan):
         self._check_charge(charge)
         reported = self.hardware.readout.effective_time_fraction
@@ -611,7 +666,8 @@ class IntegratingDetector(AbstractPixelArray):
         words = jnp.where(jnp.isfinite(self._mean(charge, plan)), 0, NONFINITE)
         if isinstance(plan, FlaggedPlan):
             words |= jnp.where(jnp.any(plan.kept, axis=(0, 1)), 0, NO_SLOPE)
-        return words.astype(jnp.int32) | self._settings_status()
+        filled = self._well_status(self._collected(charge, plan), plan)
+        return words.astype(jnp.int32) | filled | self._settings_status()
 
     @override
     def read_out(self, charge: Array, plan: FramePlan) -> Array:

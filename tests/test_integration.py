@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.status import NONFINITE, is_unknown
+from hwoutils.status import NONFINITE, SATURATED, is_unknown
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff import FramePlan
@@ -445,6 +445,42 @@ def test_coadd_and_draws():
     np.testing.assert_allclose(
         samples.var(0, ddof=1), law.variance, rtol=5 * math.sqrt(2 / (n - 1)), atol=0
     )
+
+
+@vv.case("detector-ipc", "code-verification")
+def test_a_full_pixel_is_unknown_with_those_that_it_reaches():
+    """Fails if a well is compared with a sum of frames, or without the dark charge.
+
+    Three frames of 1 dark electron each. Of two pixels in a window, one is 0.1 under
+    the well of 100 in each frame and one is 0.1 over. A star of ten wells beside the
+    window reaches three of its pixels through the coupling.
+    """
+    ipc = InterpixelCapacitance([[0, 0.1, 0], [0.02, 0, 0.04], [0, 0.05, 0]])
+    plan = FramePlan(2.0, 3)
+    charge = jnp.zeros(SHAPE).at[1, 1].set(3 * 98.9).at[2, 3].set(3 * 99.1)
+    marked = np.zeros(SHAPE, int)
+    marked[2, 3] = SATURATED
+    plain = _detector(full_well_e=100.0)
+    np.testing.assert_array_equal(plain.status(charge, plan), marked)
+    law = plain.law(charge, plan, 0)
+    data = jnp.nan_to_num(law.mean)
+    assert law.given(data, 0).status == SATURATED
+    assert jnp.isfinite(law.given(data, marked[None]).log_prob)
+    np.testing.assert_array_equal(_detector().status(1e9 + charge, plan), 0)
+
+    well = jnp.full((7, 8), 100.0).at[3, 3].set(98.0)  # the pixel (1, 1) of the window
+    whole = _detector((7, 8), ipc=ipc, full_well_e=well)
+    window = replace(whole, origin_yx=(2, 2), shape=SHAPE)
+    around = jnp.pad(charge, 1).at[0, 4].set(3000.0)
+    marked[:3, :3] = marked[1:4, 2:5] = marked[0, 2:5] = SATURATED
+    np.testing.assert_array_equal(window.status(around, plan), marked)
+    everywhere = jnp.zeros((7, 8)).at[1:7, 1:8].set(around)
+    seen = whole.status(everywhere, plan)[2:6, 2:7]
+    np.testing.assert_array_equal(seen, marked)
+    with pytest.raises(ValueError, match="native maps"):
+        _detector(full_well_e=jnp.ones(3))
+    with pytest.raises(ValueError, match="full_well_e"):
+        _detector(full_well_e=0.0)
 
 
 @vv.case("detector-gain", "code-verification")

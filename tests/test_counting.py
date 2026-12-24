@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.status import NONFINITE
+from hwoutils.status import NONFINITE, SATURATED
 from jax.test_util import check_grads
 from optixstuff import HEAD_ACCURACY, FramePlan
 from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, Image
@@ -181,6 +181,9 @@ def test_status_and_refusals():
     expected = np.zeros(SHAPE, int)
     expected[2, 2] = INFEASIBLE_RATE  # the dark charge covers -0.05 but not -1
     np.testing.assert_array_equal(detector.status(charge, PLAN), expected)
+    shallow = _detector(full_well_e=0.1)  # 2 electrons in 20 frames, and the dark ones
+    expected = np.where(charge == 2, SATURATED, expected)
+    np.testing.assert_array_equal(shallow.status(charge, PLAN), expected)
     law = detector.law(charge, PLAN, SOURCE_LEFT_OUT)
     np.testing.assert_array_equal(
         law.given(jnp.zeros((1, *SHAPE)), 0).status, SOURCE_LEFT_OUT | INFEASIBLE_RATE

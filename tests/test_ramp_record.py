@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.status import SATURATED
 from jax.test_util import check_grads
 from optixstuff import FramePlan
 from optixstuff.light import Image
@@ -319,3 +320,30 @@ def test_pixels_that_cannot_be_read():
         trial = eqx.tree_at(where, detector, jnp.asarray(value))
         score = trial.law(charge, FramePlan(4 * FRAME_S, 1), 0).given(data, 0)
         assert score.log_prob == -jnp.inf and score.status & INVALID_SETTING
+
+
+@vv.case("detector-ramp", "code-verification")
+def test_a_ramp_that_fills_up_is_lost_unless_its_full_groups_are():
+    """Fails if a pixel is thrown away whose full groups were left out already.
+
+    Reads at a quarter, a half, three quarters and the end of two ramps hold 10, 20, 30
+    and 40 electrons. The first pixel loses the last read of both ramps, the second of
+    one of them, and the third none. What is left spans two reads or three.
+    """
+    bad = np.zeros((2, 4, 1, 3), bool)
+    bad[0, 3, 0, :2] = bad[1, 3, 0, 0] = True
+    flagged = FlaggedPlan(4 * FRAME_S, bad, np.zeros_like(bad))
+    charge = jnp.full((1, 3), 80.0)
+    for well, lost, whole in (
+        (41.0, [0, 0, 0], 0),
+        (35.0, [0, SATURATED, SATURATED], SATURATED),
+        (25.0, [SATURATED] * 3, SATURATED),
+    ):
+        detector = _detector((1, 3), pattern=(4, 1, 0), read=1.0, full_well_e=well)
+        np.testing.assert_array_equal(detector.status(charge, flagged), [lost])
+        kept = np.array([lost]) == 0
+        mean = np.asarray(detector.read_out(charge, flagged))
+        np.testing.assert_allclose(mean[kept], 60.0, rtol=1e-12)
+        assert np.all(np.isnan(mean[~kept]))
+        status = detector.status(charge, FramePlan(4 * FRAME_S, 2))
+        np.testing.assert_array_equal(status, [[whole] * 3])

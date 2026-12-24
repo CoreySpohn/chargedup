@@ -189,6 +189,11 @@ class CountingDetector(AbstractPixelArray):
     makes the errors too small at a few counts per pixel. A threshold of five standard
     deviations needs ``law`` below about 1,000 counts in the sum.
 
+    A frame counts once, whatever it holds. So a bright pixel has nothing left to say
+    long before it fills up: at 5 electrons all but 1 percent of the frames count, and
+    above 35 ``status`` is ``HEAD_ACCURACY``. ``full_well_e`` of the hardware matters
+    where it is less than that, as for a register that overflows.
+
     The mean bends where a frame often holds two electrons. ``pull_back`` follows its
     tangent at the given charge, which should hold all the light but the planet's. The
     signal of a planet with ``x`` electrons per frame is then too large by a fraction of
@@ -288,6 +293,7 @@ class CountingDetector(AbstractPixelArray):
     def _law(self, total, plan, status):
         frames = plan.n_frames.astype(total.dtype)
         words = jnp.broadcast_to(as_status(status), total.shape)
+        words = words | self._well_status(total, plan)
         return CountingLaw(
             # No frames hold no charge, and then no counts.
             (total / jnp.where(frames > 0, frames, 1.0))[None],
