@@ -125,7 +125,8 @@ class IntegratingDetector(eqx.Module):
             dark_current_e_per_pixel_s: Dark current, electron per pixel per second.
             clock_induced_charge_e_per_pixel_frame: CIC, electron per pixel per frame.
             read_noise_e_rms: Read noise, electron rms per pixel per frame.
-            excess_noise_factor_sq: Variance multiplier F2 of the gain.
+            excess_noise_factor_sq: Variance multiplier F2 of the gain: 1 without one,
+                and 2 for an ideal register that multiplies electrons.
             read_time_s: Seconds spent reading a frame.
             overlaps_read: Whether collection continues during the read.
             response: Pixel box and diffusion, or None.

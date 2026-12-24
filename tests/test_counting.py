@@ -1,21 +1,26 @@
 """Counted frames against a simulation of single electrons."""
 
+import math
+from itertools import pairwise
+
 import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.status import NONFINITE, SATURATED
+from hwoutils.status import HEAD_ACCURACY, INFEASIBLE_RATE, NONFINITE, SATURATED
 from jax.test_util import check_grads
-from optixstuff import HEAD_ACCURACY, FramePlan
+from optixstuff import FramePlan
 from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, Image
-from optixstuff.status import INFEASIBLE_RATE
 from priorities.testing import check_law
+from scipy.integrate import quad_vec
+from scipy.special import i0e, i1e, ndtr
 from scipy.stats import binom
 
 from chargedup import ChargeResponse, InterpixelCapacitance, RampReadout
 from chargedup import IntegratingDetector as Hardware
+from chargedup._emccd import count_logs
 from chargedup.counting import CountingDetector, CountingLaw
 from chargedup.integration import INVALID_SETTING
 from chargedup.readout import FlaggedPlan
@@ -115,6 +120,89 @@ def test_single_electrons():
         square = (sample - expected) ** 2
         error = square.std(0) / np.sqrt(len(sample)) + 1e-3 * spread
         assert np.all(abs(square.mean(0) - spread) < 5 * error)
+
+
+def _integral(electrons, threshold, noise):
+    """Log chances of a hit and a miss and their slopes, by adaptive integration.
+
+    The output of a register of gain one, summed over the electrons that came, has the
+    density ``exp(-(sqrt(x) - sqrt(n))**2) sqrt(n / x) i1e(2 sqrt(n x))``, and an atom
+    ``exp(-n)`` at zero (Basden, Haniff and Mackay 2003). The rarer of the two outcomes
+    is integrated, for its last digits.
+    """
+    hit = threshold >= electrons
+
+    def passes(output):
+        if noise == 0:
+            return float((output > threshold) == hit)
+        side = (output - threshold) if hit else (threshold - output)
+        return ndtr(side / noise)
+
+    def density(output):
+        z = 2 * math.sqrt(electrons * output)
+        weight = math.exp(-((math.sqrt(output) - math.sqrt(electrons)) ** 2))
+        value = weight * math.sqrt(electrons / output) * i1e(z)
+        return np.array([value, weight * i0e(z) - value]) * passes(output)
+
+    atom = math.exp(-electrons) * passes(0.0)
+    total = np.array([atom, -atom])
+    edges = [0.0, threshold, np.inf] if threshold else [0.0, np.inf]
+    for ends in pairwise(edges):
+        total += quad_vec(density, *ends, epsrel=1e-12, epsabs=1e-300, norm="max")[0]
+    chance, slope = total
+    rare = math.log(chance), slope / chance
+    common = math.log1p(-chance), -slope / (1 - chance)
+    first, second = (rare, common) if hit else (common, rare)
+    return first[0], second[0], first[1], second[1]
+
+
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.parametrize("noise", [0.0, 0.06, 1.0])
+def test_the_chance_of_a_count_against_an_integral(noise):
+    """Fails if a chance or its slope is off by more than the 1e-9 that is promised.
+
+    Thresholds of 0 to 50 gains, and 0.01 to 2 electrons in a frame. Without read noise
+    also 400 gains at 0.01 electrons, where a count has a chance of 1e-176.
+    """
+
+    def logs(electrons, threshold):
+        hit, miss, failed = count_logs(electrons, threshold, noise, 64, 48, 1e-9)
+        return jnp.stack((hit, miss)), failed
+
+    cases = [(threshold, [0.01, 1.0, 2.0]) for threshold in (0.0, 0.3, 5.0, 50.0)]
+    for threshold, some in [*cases, *([(400.0, [0.01])] if noise == 0 else [])]:
+        electrons = jnp.array(some)
+        got, slopes, failed = jax.jvp(
+            lambda x, at=threshold: logs(x, at),
+            (electrons,),
+            (jnp.ones(len(some)),),
+            has_aux=True,
+        )
+        assert not np.any(failed)
+        expected = np.stack([_integral(x, threshold, noise) for x in some], -1)
+        np.testing.assert_allclose(jnp.concatenate((got, slopes)), expected, rtol=1e-9)
+
+
+def test_counts_of_long_and_bright_exposures():
+    """Fails if a sum of logs cancels, or a chance next to 0 or 1 loses its slope.
+
+    An ideal register at half occupancy, log 2 electrons: the chances of 2000 frames sum
+    to one, and 1e18 frames have their normal limit in the middle and beside it. At 40
+    electrons a miss has the chance exp(-40), and a rate of 1e-300 is a hit of 1e-300.
+    """
+    half = lambda n: CountingLaw([math.log(2)], 0, n, 1.0, 0.0, 0.0)  # noqa: E731
+    law = half(2000.0)
+    chance = jax.vmap(lambda k: jnp.exp(law.log_prob(k[None])))(jnp.arange(2001.0))
+    np.testing.assert_allclose(chance.sum(), 1, rtol=1e-12)
+    long = half(1e18)
+    for sigmas in (-1.0, 0.0, 3.0):
+        height = long.log_prob(jnp.array([5e17 + sigmas * 5e8]))
+        normal = -0.5 * math.log(math.pi * 1e18 / 2) - sigmas**2 / 2
+        np.testing.assert_allclose(height, normal, rtol=1e-6)
+    hit, miss, failed = count_logs(jnp.array([1e-300, 40.0]), 0.0, 0.0, 64, 48, 1e-9)
+    assert not np.any(failed)
+    np.testing.assert_allclose(hit, [math.log(1e-300), -math.exp(-40)], rtol=1e-14)
+    np.testing.assert_allclose(miss, [-1e-300, -40.0], rtol=1e-14)
 
 
 @vv.case("detector-readout", "code-verification")
