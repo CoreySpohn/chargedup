@@ -773,11 +773,12 @@ class IntegratingDetector(AbstractPixelArray):
     def law(self, charge: Array, plan: FramePlan, status: ArrayLike) -> SetLaw:
         """Return the Gaussian law of one read, with the coupling of its pixels.
 
-        Electrons are not Gaussian where there are few. In reads of 1.5 electrons rms,
-        with half an electron of dark and clock-induced charge, the light that a fit
-        finds scatters with 1.13, 1.18, 1.08 and 1.01 times the variance that this law
-        promises for 0.01, 1, 10 and 100 electrons in a pixel, and with 2.5 and 1.6
-        times for the first two without any read noise.
+        Electrons are not Gaussian where there are few. Fit one light to many reads of
+        1.5 electrons rms, with half an electron of dark and clock-induced charge in
+        each, and let the noise follow the light. The result scatters with 1.06, 1.10,
+        1.06 and 1.01 times the variance that this law promises for 0.01, 1, 10 and 100
+        electrons in a pixel, and with 2.5 and 1.6 times for the first two without any
+        read noise.
         """
         noise = self.noise(charge, plan)
         noise = GridNoise(noise.before[None], noise.after[None], noise.kernel)
