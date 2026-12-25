@@ -12,6 +12,7 @@ import jax.scipy.special as jsp
 import numpy as np
 from hwoutils.precision import float_dtype
 from hwoutils.quadrature import gauss_legendre_rule
+from jax.custom_derivatives import SymbolicZero
 
 
 @lru_cache
@@ -34,6 +35,50 @@ def _poisson_masses(mean, cut):
     y = jnp.where(large, 0.0, x)
     terms = jnp.concatenate((jnp.ones_like(y), y / jnp.maximum(n[1:], 1.0)), axis=-1)
     return jnp.where(large, masses, jnp.exp(-y) * jnp.cumprod(terms, axis=-1))
+
+
+@jax.custom_jvp
+def _poisson_sum(rate, table):
+    """Sum of ``table[n]`` times the mass of n at a Poisson rate, over the table.
+
+    Horner's rule keeps one number for each rate where a sum of masses keeps one for
+    each mass, and positive terms add up without cancellation. The slope in the rate is
+    the sum over the steps of the table, so no derivative stores the terms either.
+    """
+    each = 1.0 / jnp.arange(1, len(table), dtype=rate.dtype)
+
+    def step(total, term):
+        entry, inverse = term
+        return entry + total * rate * inverse, None
+
+    start = jnp.broadcast_to(
+        table[-1], jnp.broadcast_shapes(rate.shape, table.shape[1:])
+    )
+    # Many steps in one pass over the pixels: fewer passes through memory.
+    total, _ = jax.lax.scan(step, start, (table[:-1], each), reverse=True, unroll=32)
+    return jnp.exp(-rate) * total
+
+
+@partial(_poisson_sum.defjvp, symbolic_zeros=True)
+def _poisson_sum_jvp(primals, tangents):
+    (rate, table), (d_rate, d_table) = primals, tangents
+    value = _poisson_sum(rate, table)
+    slope = jnp.zeros_like(value)
+    if type(d_rate) is not SymbolicZero:
+        steps = jnp.diff(table, axis=0, append=jnp.zeros_like(table[-1:]))
+        slope = slope + d_rate * _poisson_sum(rate, steps)
+    if type(d_table) is not SymbolicZero:
+        slope = slope + _poisson_sum(rate, d_table)
+    return value, slope
+
+
+def _beyond(rate, cut):
+    """Chance that a Poisson number exceeds cut, by the side that does not cancel."""
+    high = rate > cut
+    n = jnp.arange(3 * cut + 1)
+    above = _poisson_sum(jnp.where(high, cut, rate), (n > cut).astype(rate.dtype))
+    up_to = _poisson_sum(rate, jnp.ones(cut + 1, rate.dtype))
+    return jnp.where(high, 1.0 - up_to, above)
 
 
 def _gamma_tails(x, cut):
@@ -160,13 +205,14 @@ def count_logs(lam, threshold, sigma, cut, order, accuracy):
     """
     threshold, sigma = jnp.broadcast_arrays(threshold, sigma)
     hits, misses, error, first_increment = _read_integral(threshold, sigma, cut, order)
-    masses = _poisson_masses(lam, cut)
-    omitted = jsp.gammainc(float(cut + 1), jnp.where(lam > 0, lam, 1.0))
-    omitted = jnp.where(lam > 0, omitted, 0.0)
+    omitted = _beyond(lam, cut)
     # Clamp the omitted electron counts to cut. This gives a lower hit
     # bound and an upper miss bound, with the same absolute bracket width.
-    hit = jnp.sum(masses * hits, axis=-1) + omitted * hits[..., -1]
-    miss = jnp.sum(masses * misses, axis=-1) + omitted * misses[..., -1]
+    hit, miss = (
+        _poisson_sum(lam, jnp.moveaxis(t, -1, 0)) + omitted * t[..., -1]
+        for t in (hits, misses)
+    )
+    last = cut * jnp.log(jnp.where(lam > 0, lam, 1.0)) - lam - lgamma(cut + 1)
     precision = jnp.finfo(float_dtype())
     # XLA may flush subnormal summands even when their sum is normal.
     # Count the positive gamma/Poisson terms on all read-noise nodes.
@@ -181,8 +227,8 @@ def count_logs(lam, threshold, sigma, cut, order, accuracy):
     # all increments starting at n=cut, each bounded by the miss at cut.
     # Its first retained term alone bounds the true slope from below. Use
     # the integral for S[1]-S[0] directly to keep a small increment intact.
-    slope_lower = masses[..., 0] * (first_increment - error)
-    slope_radius = (masses[..., -1] + omitted) * misses[..., -1] + 4 * error + underflow
+    slope_lower = jnp.exp(-lam) * (first_increment - error)
+    slope_radius = (jnp.exp(last) + omitted) * misses[..., -1] + 4 * error + underflow
     relative_error = 2 * radius / jnp.where(
         lower > 0, lower, 1.0
     ) + 2 * slope_radius / jnp.where(slope_lower > 0, slope_lower, 1.0)
