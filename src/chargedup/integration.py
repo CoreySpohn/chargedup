@@ -297,13 +297,19 @@ class AbstractPixelArray(AbstractDetector):
                 )
 
     @property
-    def grid(self) -> PixelGrid:
-        """Recorded pixels in the physical array's coordinate system."""
+    def array_grid(self) -> PixelGrid:
+        """All pixels of the array, also those beside a window, around its own axis."""
         grid = self.hardware.grid
         if self.basis_arcsec is not None:
             grid = replace(grid, basis=self.basis_arcsec)
         if self.axis_xy is not None:
             grid = replace(grid, center_x=self.axis_xy[0], center_y=self.axis_xy[1])
+        return grid
+
+    @property
+    def grid(self) -> PixelGrid:
+        """Recorded pixels in the physical array's coordinate system."""
+        grid = self.array_grid
         if self.shape is None:
             return grid
         row, col = self.origin_yx
