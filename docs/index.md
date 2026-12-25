@@ -3,6 +3,16 @@
 Detector physics for coronagraph simulation: pixel response, inter-pixel capacitance, flat
 field, gain and readout.
 
+New here? [From a data sheet to a frame](from_a_data_sheet_to_a_frame.md) builds a detector, draws
+a frame and checks it by hand.
+
+```{toctree}
+:maxdepth: 1
+:hidden:
+
+from_a_data_sheet_to_a_frame
+```
+
 ## The hardware and the laws
 
 `IntegratingDetector` holds the pixels and the electronics: size, quantum
