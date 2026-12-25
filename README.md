@@ -14,7 +14,7 @@
 
 `IntegratingDetector` holds the pixels and the electronics. `chargedup.integration.IntegratingDetector` collects an optical field over those pixels (box and charge diffusion as one Fourier multiplier on the band-limited oversampled intensity), then applies the flat, inter-pixel capacitance and read noise in a fixed order, with the exact marginal variance and correlated draws. `CoaddedReadout` is the readout law of a sum of whole frames, `RampReadout` of a fitted slope.
 
-`chargedup.counting.CountingDetector` counts the frames above an output threshold with a binomial law. The [documentation](docs/index.md) says which object does what.
+`chargedup.counting.CountingDetector` counts the frames above an output threshold with a binomial law. The page [from a data sheet to a frame](docs/from_a_data_sheet_to_a_frame.md) builds a detector step by step, and the [documentation](docs/index.md) says which object does what.
 
 ## Installation
 
