@@ -77,15 +77,17 @@ def test_t5_deconvolution_kernel_composes_to_an_impulse(precision):
         deconv, support=(3, 3)
     )
     assert residual < 1e-3
-    transfer = [
-        np.fft.fft2(coupling_module._embed(k, size)) for k in (ipc.kernel, deconv)
-    ]
-    left = np.fft.ifft2(transfer[0] * transfer[1]).real
-    left[0, 0] -= 1
-    np.testing.assert_allclose(residual, np.abs(left).max(), rtol=1e-9)
     np.testing.assert_allclose(np.asarray(ipc.kernel), forward, rtol=0, atol=1e-5)
     with pytest.raises(ValueError, match="non-negative"):
         InterpixelCapacitance.from_deconvolution_kernel(forward, support=(3, 3))
+
+    # More is cut off here. It goes to the center, and the residual has to know that.
+    sharp = np.array([[0.0, -0.02, 0.0], [-0.02, 1.08, -0.02], [0.0, -0.02, 0.0]])
+    ipc, residual = InterpixelCapacitance.from_deconvolution_kernel(sharp, (3, 3))
+    both = [np.fft.fft2(coupling_module._embed(x, size)) for x in (ipc.kernel, sharp)]
+    left = np.fft.ifft2(both[0] * both[1]).real
+    left[0, 0] -= 1
+    np.testing.assert_allclose(residual, np.abs(left).max(), rtol=1e-9)
 
 
 @vv.case("detector-ipc", "code-verification")
