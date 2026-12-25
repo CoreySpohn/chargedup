@@ -391,10 +391,13 @@ class RampReadout(AbstractReadout):
     def read_variance(self, plan, like, read):
         count = align_offset(plan.n_frames.astype(like.dtype), like.shape)
         span, _, read_term = self._sums(plan)
-        return (
+        # A pixel without a slope divides by one, or all reverse slopes are NaN.
+        lost = span == 0
+        variance = (
             (self.effective_frames**2)
             * read_term
-            / span**2
+            / jnp.where(lost, 1.0, span) ** 2
             * count
             * jnp.asarray(read, dtype=like.dtype) ** 2
         )
+        return jnp.where(lost, jnp.nan, variance)

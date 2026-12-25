@@ -391,6 +391,15 @@ def test_pixels_that_cannot_be_read():
     score = law.given(data, jnp.array([0, 1]))
     np.testing.assert_allclose(score.log_prob, norm.logpdf(0, 0, variance**0.5))
 
+    # The noise of the pixel that is left out must not reach the slopes of the other.
+    def scored(point):
+        where = lambda d: d.hardware.read_noise_e_rms  # noqa: E731
+        trial = eqx.tree_at(where, detector, point[1])
+        law = trial.law(point[0] * charge, plan, 0)
+        return law.given(data, jnp.array([0, 1])).log_prob
+
+    check_grads(scored, (jnp.array([1.1, 1.3]),), order=1, eps=1e-4)
+
     # A trial of a fit gets past the constructor, and its square would hide the sign.
     for where, value in (
         (lambda d: d.hardware.read_noise_e_rms, -1.0),

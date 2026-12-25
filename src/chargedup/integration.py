@@ -723,7 +723,7 @@ class IntegratingDetector(AbstractPixelArray):
             excess = self._window(h.excess_noise_factor_sq, self._reach)
             coupled = h.ipc.couple_variance(excess * self._collected(charge, plan))
             # The flags of a pixel weight in time all that it records.
-            shot = self.recorded(coupled) * h.readout.variance_per_electron(plan)
+            shot = self.recorded(coupled) * self._share_of_readout(plan)
         known = ~is_unknown(self.status(charge, plan))
         return jnp.where(known, shot + self.read_variance(plan), jnp.nan)
 
@@ -734,7 +734,16 @@ class IntegratingDetector(AbstractPixelArray):
             # Every recorded pixel then weights the charge of a neighbor in its own way.
             raise ValueError("flagged ramps of coupled pixels have no single variance")
         excess = self._window(h.excess_noise_factor_sq, self._reach)
-        return excess * h.readout.variance_per_electron(plan)
+        return excess * self._share_of_readout(plan)
+
+    def _share_of_readout(self, plan):
+        """What the readout makes of the variance of an electron, 0 without a slope.
+
+        ``status`` marks a pixel without a slope. A NaN here would make the reverse
+        slopes of all pixels NaN.
+        """
+        share = self.hardware.readout.variance_per_electron(plan)
+        return jnp.where(jnp.isnan(share), 0.0, share)
 
     @override
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
