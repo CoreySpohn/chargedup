@@ -59,7 +59,7 @@ def test_t5_deconvolution_kernel_composes_to_an_impulse(precision):
     true forward kernel to the same order.
 
     Fails if the forward and deconvolution kernels are swapped (the inversion
-    returns negative taps and raises).
+    returns negative taps and raises), or if the residual is that of another kernel.
 
     Args:
         precision: Active floating-point dtype.
@@ -77,6 +77,12 @@ def test_t5_deconvolution_kernel_composes_to_an_impulse(precision):
         deconv, support=(3, 3)
     )
     assert residual < 1e-3
+    transfer = [
+        np.fft.fft2(coupling_module._embed(k, size)) for k in (ipc.kernel, deconv)
+    ]
+    left = np.fft.ifft2(transfer[0] * transfer[1]).real
+    left[0, 0] -= 1
+    np.testing.assert_allclose(residual, np.abs(left).max(), rtol=1e-9)
     np.testing.assert_allclose(np.asarray(ipc.kernel), forward, rtol=0, atol=1e-5)
     with pytest.raises(ValueError, match="non-negative"):
         InterpixelCapacitance.from_deconvolution_kernel(forward, support=(3, 3))

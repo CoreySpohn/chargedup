@@ -397,6 +397,7 @@ def test_pixels_that_cannot_be_read():
         (lambda d: d.hardware.read_noise_e_rms, jnp.nan),
         (lambda d: d.hardware.dark_current_e_per_pixel_s, -0.1),
         (lambda d: d.hardware.excess_noise_factor_sq, 2.0),
+        (lambda d: d.hardware.clock_induced_charge_e_per_pixel_frame, 0.1),
         (lambda d: d.hardware.flat, [[1.0, 0.0]]),
     ):
         trial = eqx.tree_at(where, detector, jnp.asarray(value))

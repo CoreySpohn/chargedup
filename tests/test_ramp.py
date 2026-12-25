@@ -293,8 +293,8 @@ def test_ramp_refuses_what_it_does_not_model(precision):
     with pytest.raises(ValueError, match="clock-induced"):
         IntegratingDetector(
             pixel_scale_arcsec=0.02,
-            shape=(1, 1),
-            clock_induced_charge_e_per_pixel_frame=0.01,
+            shape=(1, 2),
+            clock_induced_charge_e_per_pixel_frame=[[0.0, 0.01]],
             readout=RampReadout(3),
         )
     with pytest.raises(ValueError, match="excess noise"):

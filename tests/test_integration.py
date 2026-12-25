@@ -638,8 +638,10 @@ def test_oblique_pixels_and_a_moved_axis():
     x, y = cells.coordinates()
     at, width = np.array([0.02, -0.03]), 0.21
     data = jnp.exp(-((x - at[0]) ** 2 + (y - at[1]) ** 2) / (2 * width**2))
-    # The cutoff only has to be below half a cycle per sample to be taken.
-    out = detector.gather(Image(data, 0, cells, (), "density", 2.0)).data
+    # The cutoff only has to be below half a cycle per sample to be taken. The longer
+    # side of a pixel is 0.15, which allows 10 at three samples. A row of the basis, in
+    # place of a column, would allow 9.91.
+    out = detector.gather(Image(data, 0, cells, (), "density", 9.95)).data
     total = float(jnp.sum(out))
     np.testing.assert_allclose(total, 2 * np.pi * width**2, rtol=1e-7)
     rows, columns = np.indices(out.shape)
@@ -676,7 +678,11 @@ def test_zero_fitted_well():
 
 
 def test_saturation_follows_charge():
-    """A single off-center tap has no diagonal neighbors."""
+    """A single off-center tap has no diagonal neighbors.
+
+    Taps that a fit may change count as well, also where they are zero now, and with
+    them the center.
+    """
     taps = np.array([[0.0, 0.0, 0.0], [0.0, 0.8, 0.2], [0.0, 0.0, 0.0]])
     ipc = InterpixelCapacitance.from_kernel(taps)
     detector = IntegratingDetector(
@@ -685,6 +691,12 @@ def test_saturation_follows_charge():
     charge = jnp.zeros(detector.charge_grid.shape).at[2, 2].set(2.0)
     expected = np.zeros((5, 5), int)
     expected[2, 2:4] = SATURATED
+    np.testing.assert_array_equal(
+        detector._well_status(charge, FramePlan(1.0, 1)), expected
+    )
+    fitted = InterpixelCapacitance([[0, 0, 1.0]], fitted_taps=[[True, False, False]])
+    detector = eqx.tree_at(lambda d: d.hardware.ipc, detector, fitted)
+    expected[2, 1] = SATURATED
     np.testing.assert_array_equal(
         detector._well_status(charge, FramePlan(1.0, 1)), expected
     )

@@ -161,8 +161,9 @@ def _integral(electrons, threshold, noise):
 def test_the_chance_of_a_count_against_an_integral(noise):
     """Fails if a chance or its slope is off by more than the 1e-9 that is promised.
 
-    Thresholds of 0 to 50 gains, and 0.01 to 2 electrons in a frame. Without read noise
-    also 400 gains at 0.01 electrons, where a count has a chance of 1e-176.
+    Thresholds of 0 to 50 gains, and 0.01 to 2 electrons in a frame. Up to 35 electrons
+    at one gain, where some frames hold more than the 64 that are summed. Without read
+    noise also 400 gains at 0.01 electrons, where a count has a chance of 1e-176.
     """
 
     def logs(electrons, threshold):
@@ -170,6 +171,7 @@ def test_the_chance_of_a_count_against_an_integral(noise):
         return jnp.stack((hit, miss)), failed
 
     cases = [(threshold, [0.01, 1.0, 2.0]) for threshold in (0.0, 0.3, 5.0, 50.0)]
+    cases.append((1.0, [20.0, 30.0, 35.0]))
     for threshold, some in [*cases, *([(400.0, [0.01])] if noise == 0 else [])]:
         electrons = jnp.array(some)
         got, slopes, failed = jax.jvp(
@@ -189,6 +191,7 @@ def test_counts_of_long_and_bright_exposures():
     An ideal register at half occupancy, log 2 electrons: the chances of 2000 frames sum
     to one, and 1e18 frames have their normal limit in the middle and beside it. At 40
     electrons a miss has the chance exp(-40), and a rate of 1e-300 is a hit of 1e-300.
+    A rate of 1e-310 may count as zero in a comparison, and is refused.
     """
     half = lambda n: CountingLaw([math.log(2)], 0, n, 1.0, 0.0, 0.0)  # noqa: E731
     law = half(2000.0)
@@ -203,6 +206,8 @@ def test_counts_of_long_and_bright_exposures():
     assert not np.any(failed)
     np.testing.assert_allclose(hit, [math.log(1e-300), -math.exp(-40)], rtol=1e-14)
     np.testing.assert_allclose(miss, [-1e-300, -40.0], rtol=1e-14)
+    failed = count_logs(jnp.array([1e-310, 1.0]), 0.0, 0.0, 64, 48, 1e-9)[2]
+    np.testing.assert_array_equal(failed, [True, False])
 
 
 @vv.case("detector-readout", "code-verification")
@@ -469,8 +474,9 @@ def test_the_best_frame_time_of_an_ideal_register():
     """Closed form without threshold, read noise or dark: (1 - u) exp(u) = exp(-c).
 
     ``u`` is the electrons of light in a frame and ``c`` the clock-induced charge. With
-    ``u = 1/2`` the charge is ``c = -log(1/2) - 1/2``. Then the derivatives in the rate
-    and under vmap, the frames where nothing bounds them and where no light comes.
+    ``u = 1/2`` the charge is ``c = -log(1/2) - 1/2``. Then the derivatives in the rate,
+    also with a read that costs time, and under vmap, the frames where nothing bounds
+    them and where no light comes.
     """
     charge = float(np.log(2.0) - 0.5)
     ideal = dict(response=None, pixel_pitch_um=None, dark_current_e_per_pixel_s=0.0)
@@ -482,7 +488,9 @@ def test_the_best_frame_time_of_an_ideal_register():
     rates = jnp.array([0.1, 2.0])
     frames = jax.vmap(detector.best_frame_time_s)(rates)
     np.testing.assert_allclose(frames, 0.5 / rates, rtol=1e-12)
-    check_grads(detector.best_frame_time_s, (0.3,), order=1, modes=("fwd", "rev"))
+    slow = _detector(read_time_s=3.0, **ideal, **quiet)
+    for one in (detector, slow):
+        check_grads(one.best_frame_time_s, (0.3,), order=1, modes=("fwd", "rev"))
     assert detector.best_frame_time_s(0.0) == jnp.inf
     bare = _detector(clock_induced_charge_e_per_pixel_frame=0.0, **ideal, **quiet)
     np.testing.assert_allclose(bare.best_frame_time_s(1.0), 0.02, rtol=1e-12)
