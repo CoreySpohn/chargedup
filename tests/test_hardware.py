@@ -86,6 +86,13 @@ def test_impossible_hardware_is_refused():
         _detector(flat=flat)
 
 
+def test_a_measured_efficiency_ends_with_its_table():
+    """Fails if light beyond the table is counted, or a constant hides the table."""
+    detector = _detector(qe_curve=([500.0, 600.0], [0.5, 0.8]))
+    found = detector.quantum_efficiency(jnp.array([499.0, 500.0, 550.0, 600.0, 601.0]))
+    np.testing.assert_allclose(found, [0.0, 0.5, 0.65, 0.8, 0.0], rtol=1e-14)
+
+
 def test_the_flat_window_slices_the_flat_and_zeros_off_the_detector(precision):
     """The window is the flat at the crop and zero where no pixel exists.
 
