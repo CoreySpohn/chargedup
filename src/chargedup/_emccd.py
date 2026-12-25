@@ -11,15 +11,15 @@ import jax.numpy as jnp
 import jax.scipy.special as jsp
 import numpy as np
 from hwoutils.precision import float_dtype
+from hwoutils.quadrature import gauss_legendre_rule
 
 
 @lru_cache
 def _legendre_rule(order):
     """Tabulate a fixed composite rule on [0, 1] before tracing its operands."""
-    nodes, weights = np.polynomial.legendre.leggauss(order)
-    panels = 4
-    nodes = ((nodes + 1) / 2 + np.arange(panels)[:, None]) / panels
-    return nodes.ravel(), np.tile(weights / (2 * panels), panels)
+    low = np.arange(4)[:, None] / 4
+    nodes, weights = gauss_legendre_rule(low, low + 0.25, order)
+    return nodes.ravel(), weights.ravel()
 
 
 def _poisson_masses(mean, cut):
