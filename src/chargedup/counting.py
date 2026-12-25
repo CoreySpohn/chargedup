@@ -243,8 +243,9 @@ class CountingDetector(AbstractPixelArray):
 
         It treats each electron as adding a count on its own, with the chance that it
         passes the threshold through the register and the read noise. That is exact for
-        no threshold and no read noise, and costs under 1 percent of the noise at the
-        threshold of five read noises that counting uses.
+        no threshold and no read noise. At the threshold of five read noises that
+        counting uses it costs under 1 percent of the noise, and 5 percent where the
+        read noise is as much as a fifth of the gain.
 
         Args:
             electrons_per_s: Photoelectrons per pixel per second from all the light,
@@ -283,10 +284,11 @@ class CountingDetector(AbstractPixelArray):
         for _ in range(_STEPS):
             value, slope = residual(u)
             u = jnp.maximum(u - value / slope, _LEAST)
-        # One more step, with the slope held, gives the derivatives of the root.
+        # Each step from the root itself carries one more order of derivatives.
         u = jax.lax.stop_gradient(u)
-        value, slope = residual(u)
-        u = u - value / jax.lax.stop_gradient(slope)
+        for _ in range(2):
+            value, slope = residual(u)
+            u = u - value / slope
         u = jnp.where(u > _LEAST, u, _LEAST)
         lit = per_s > 0
         return jnp.where(lit, u / jnp.where(lit, per_s, 1.0), jnp.inf)

@@ -476,7 +476,9 @@ def test_the_best_frame_time_of_an_ideal_register():
     ``u`` is the electrons of light in a frame and ``c`` the clock-induced charge. With
     ``u = 1/2`` the charge is ``c = -log(1/2) - 1/2``. Then the derivatives in the rate,
     also with a read that costs time, and under vmap, the frames where nothing bounds
-    them and where no light comes.
+    them and where no light comes. Fails if a final Newton step loses the
+    curvature in rate. The central difference at 0.3 uses a step of 1e-4.
+    Allow 1e-5 relative for truncation and cancellation.
     """
     charge = float(np.log(2.0) - 0.5)
     ideal = dict(response=None, pixel_pitch_um=None, dark_current_e_per_pixel_s=0.0)
@@ -491,6 +493,10 @@ def test_the_best_frame_time_of_an_ideal_register():
     slow = _detector(read_time_s=3.0, **ideal, **quiet)
     for one in (detector, slow):
         check_grads(one.best_frame_time_s, (0.3,), order=1, modes=("fwd", "rev"))
+    time = slow.best_frame_time_s
+    rate, step = 0.3, 1e-4
+    second = (time(rate + step) - 2 * time(rate) + time(rate - step)) / step**2
+    np.testing.assert_allclose(jax.grad(jax.grad(time))(rate), second, rtol=1e-5)
     assert detector.best_frame_time_s(0.0) == jnp.inf
     bare = _detector(clock_induced_charge_e_per_pixel_frame=0.0, **ideal, **quiet)
     np.testing.assert_allclose(bare.best_frame_time_s(1.0), 0.02, rtol=1e-12)
