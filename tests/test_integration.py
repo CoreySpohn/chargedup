@@ -182,6 +182,44 @@ def test_a_dark_hole_beside_bright_light(samples, whole, part):
 
 
 @vv.case("detector-pixel-scale", "code-verification")
+@pytest.mark.parametrize(("samples", "limit"), [(1, 5e-6), (2, 1e-10), (3, 1e-12)])
+def test_the_end_of_bright_light_stays_far_from_a_dark_hole(samples, limit):
+    """Fails if light that ends somewhere rings in all pixels of the array.
+
+    Bright spots, as fine as a telescope makes them at 0.465 cycles per pixel, stand
+    beyond 28 pixels from the middle, and the light is known up to 40. The array ends 8
+    pixels before that or 20 beyond. Either way the pixels in the middle hold the
+    sine-integral primitive, to ``limit`` of the brightest spot, and only the pixels at
+    the end and beyond it are marked. While the samples ended in a jump the errors were
+    2e-5, 1e-7 and 6e-7.
+    """
+    cutoff, spots = 0.465, np.array([-51, -40.3, -33.6, 28.4, 34.7, 39.9, 46, 53])
+    height = spots**2
+
+    def primitive(x):
+        u = cutoff * (x[:, None] - spots)
+        return (sici(2 * np.pi * u)[0] / np.pi - u * np.sinc(u) ** 2) @ height / cutoff
+
+    for width in (64, 120):
+        hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=(32, width))
+        d = IntegratingDetector(hardware, samples)
+        x = np.asarray(d.cells().coordinates().x) / PIXEL
+        at = np.arange(width) - (width - 1) / 2
+        known = abs(x) < 40
+        values = np.sinc(cutoff * (x[..., None] - spots)) ** 2 @ height
+        words = jnp.where(known, 0, PIXEL_UNKNOWN)
+        light = Image(
+            jnp.asarray(values * known), words, d.cells(), (), "density", cutoff / PIXEL
+        )
+        image = d.gather(light)
+        np.testing.assert_array_equal(np.asarray(image.status)[16] == 0, abs(at) < 39)
+        dark = abs(at) < 12
+        true = primitive(at[dark] + 0.5) - primitive(at[dark] - 0.5)
+        seen = np.asarray(image.data)[16, dark] / PIXEL**2
+        np.testing.assert_allclose(seen, true, rtol=0, atol=limit * height.max())
+
+
+@vv.case("detector-pixel-scale", "code-verification")
 def test_sampling_and_status():
     """Fails if a total or aliased density is integrated, or bits cross axes.
 

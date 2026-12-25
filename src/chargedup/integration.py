@@ -18,11 +18,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf
-from hwoutils.precision import require_float64
+from hwoutils.precision import like, require_float64
 from hwoutils.random import poisson
 from hwoutils.status import (
     INVALID_SETTING,
     NO_SLOPE,
+    NONFINITE,
+    PIXEL_UNKNOWN,
     SATURATED,
     as_status,
     is_unknown,
@@ -40,6 +42,30 @@ from chargedup.readout import CoaddedReadout, FlaggedPlan, RampReadout
 from chargedup.response import ChargeResponse, sample_pixels
 
 _GUARD_PX = 6
+# With one sample per pixel light can hold nearly the finest wave of the samples. Over
+# fewer of them than this the end of bright light still rings in pixels far from it.
+_FADE_AT_ONE = 20
+
+
+def _binomial(n: int) -> np.ndarray:
+    """Return n + 1 weights, whose sum is a smooth step without the finest wave."""
+    return np.array([math.comb(n, i) / 2**n for i in range(n + 1)])
+
+
+def _fade_beside(ended: Array, n: int, dtype) -> Array:
+    """Return one, and beside a sample without light a smooth fall to zero over n."""
+    lost, ones = ended.astype(dtype), (1,) * ended.ndim
+    for axis in (ended.ndim - 2, ended.ndim - 1):
+        width = tuple(n + 1 if i == axis else 1 for i in range(ended.ndim))
+        sides = [(n, n) if i == axis else (0, 0) for i in range(ended.ndim)]
+        lost = jax.lax.reduce_window(lost, 0.0, jax.lax.max, width, ones, sides)
+    for axis in (-2, -1):
+        size = lost.shape[axis] - n
+        lost = sum(
+            share * jax.lax.slice_in_dim(lost, i, i + size, axis=axis)
+            for i, share in enumerate(_binomial(n).tolist())
+        )
+    return 1 - lost
 
 
 class AbstractDetector(eqx.Module):
@@ -398,22 +424,46 @@ class AbstractPixelArray(AbstractDetector):
     def spectral_breaks_nm(self) -> np.ndarray:
         return self.hardware.spectral_breaks_nm()
 
-    def _integrate(self, data, axes, cutoff_per_sample):
-        """The linear part shared by collection and its transpose."""
+    def _combine(self, words, radius):
+        """Combine the words of all samples within some pixels of a charge pixel."""
+        q, lead = self.oversample, words.shape[:-2]
+        ny, nx = words.shape[-2:]
+        words = words.reshape((*lead, ny // q, q, nx // q, q))
+        words = jnp.bitwise_or.reduce(words, axis=(-3, -1))
+        ones = (1,) * len(lead)
+        border = _GUARD_PX + self.margin_px - self._reach - radius
+        return jax.lax.reduce_window(
+            words,
+            jnp.int32(0),
+            jax.lax.bitwise_or,
+            (*ones, 2 * radius + 1, 2 * radius + 1),
+            (*ones, 1, 1),
+            ((0, 0),) * len(lead) + ((-border, -border),) * 2,
+        )
+
+    def _integrate(self, data, axes, cutoff_per_sample, ended=None):
+        """The linear part shared by collection and its transpose.
+
+        Light that ends rings through all pixels. So the samples fade smoothly to zero
+        before the end of the array, and before those without data (``ended``, booleans
+        with the shape of ``data``). The pixels whose own light that would touch are
+        read from samples that fade in the outer guard alone, and only these see the
+        ringing.
+        """
         h = self.hardware
         cells = self.cells()
-        # A cumulative binomial kernel gives a smooth step with a high-order
-        # zero at Nyquist. Only samples in the outer guard are attenuated.
-        n = _GUARD_PX * self.oversample
-        steps = [math.comb(n, i) / 2**n for i in range(n)]
-        ramp = jnp.cumsum(jnp.asarray(steps, dtype=data.dtype))
+        guard = _GUARD_PX * self.oversample
+        fade = _FADE_AT_ONE if self.oversample == 1 else guard
 
-        def taper(length):
-            return jnp.concatenate(
-                (ramp, jnp.ones(length - 2 * n, dtype=data.dtype), ramp[::-1])
-            )
+        def ends(n):
+            """Fade n samples at each end of the array."""
+            rows, columns = (np.ones(size) for size in cells.shape)
+            # The step has a zero of high order at the Nyquist frequency.
+            ramp = np.cumsum(_binomial(n))[:-1]
+            for axis in (rows, rows[::-1], columns, columns[::-1]):
+                axis[:n] *= ramp[: axis.size]
+            return like(rows[:, None] * columns, data)
 
-        window = taper(cells.shape[0])[:, None] * taper(cells.shape[1])
         # A bare box is the zero-width limit, independent of physical pitch.
         response, pitch = h.response, h.pixel_pitch_um
         if response is None:
@@ -433,10 +483,29 @@ class AbstractPixelArray(AbstractDetector):
             )
             return sample_pixels(samples, grid, response, pitch).data
 
-        # Calibrate out the taper's small response to uniform illumination.
-        # This factor is independent of the incident field.
-        unit = collect(window, ()) / grid.pixel_area
-        charge = collect(data * window, axes) / unit
+        def through(window, needed=True):
+            # Calibrate out the window's small response to uniform illumination.
+            # This factor is independent of the incident field.
+            unit = collect(window, axes if window.ndim > 2 else ()) / grid.pixel_area
+            return collect(data * window, axes) / jnp.where(needed, unit, 1.0)
+
+        window = ends(fade)
+        if ended is not None:
+            window = window * jax.lax.cond(
+                jnp.any(ended),
+                lambda: _fade_beside(ended, fade, data.dtype),
+                lambda: jnp.ones(ended.shape, data.dtype),
+            )
+        # Charge diffuses into a pixel from as far as the margin without the coupling.
+        faded = jnp.int32(window != 1)
+        faded = self._combine(faded, self.margin_px - self._reach) != 0
+        charge = through(window, ~faded)
+        if ended is not None or fade > guard:
+            charge = jax.lax.cond(
+                jnp.any(faded),
+                lambda: jnp.where(faded, through(ends(guard)), charge),
+                lambda: charge,
+            )
         if self.grid.shape == h.shape:
             return h._flat(charge)
         return charge * h.flat_window(
@@ -464,6 +533,16 @@ class AbstractPixelArray(AbstractDetector):
         Combine status over components and take the central grid.shape
         for the recorded frame. Coupling is already included in the reach.
 
+        **Where light ends, only pixels near the end see it.** An image that covers a
+        part of the array ends with a jump, which rings in an interpolation. So the
+        samples fade out over the six pixels before one without data, or before the end
+        of the array, and over 20 with one sample per pixel. A pixel that this does not
+        reach sees nothing of the end. In the dark hole of a coronagraph whose data end
+        40 pixels away, in light 2e6 times as bright, the error is below 3e-4 of the
+        light of the hole. The jump would add 3, 0.01 and 0.1 times that light at 1, 2
+        and 3 samples per pixel. Pixels nearer to the end keep all that is known, and
+        see the ringing.
+
         **Beside bright light take two samples per pixel.** The interpolation has a
         faint tail, longer the closer the samples are to the coarsest that the light
         allows, so one width does not serve all light. For pixels of 0.45 lambda/D
@@ -478,29 +557,15 @@ class AbstractPixelArray(AbstractDetector):
             raise ValueError("expected a density with a declared cutoff")
         if light.data.ndim > len(light.axes) + 2:
             return jax.vmap(self.gather)(light)
-        q = self.oversample
         # A step along one pixel axis has the length of that column of the basis.
         sides = np.linalg.norm(light.grid.basis, axis=0)
         cutoff = tuple(float(light.cutoff * side) for side in sides)
         values = jnp.where(jnp.isfinite(light.data), light.data, 0.0)
-        charge = self._integrate(values, light.axes, cutoff)
-        leading = (1,) * len(light.axes)
-        radius = self.margin_px + 1
-        width = 2 * radius + 1
-        # First combine the subpixels. A native sliding OR then covers
-        # the physical reach and the samples beside a pixel.
-        ny, nx = light.grid.shape
-        words = light.status.reshape((*light.data.shape[:-2], ny // q, q, nx // q, q))
-        words = jnp.bitwise_or.reduce(words, axis=(-3, -1))
-        border = _GUARD_PX - 1 - self._reach
-        status = jax.lax.reduce_window(
-            words,
-            jnp.int32(0),
-            jax.lax.bitwise_or,
-            (*leading, width, width),
-            (*leading, 1, 1),
-            ((0, 0),) * len(leading) + ((-border, -border),) * 2,
-        )
+        # Beside a source that nobody can place the light of the others goes on.
+        ended = (light.status & (PIXEL_UNKNOWN | NONFINITE)) != 0
+        charge = self._integrate(values, light.axes, cutoff, ended)
+        # A sliding OR covers the physical reach and the samples beside a pixel.
+        status = self._combine(light.status, self.margin_px + 1)
         return Image(charge, status, self.charge_grid, light.axes, "total")
 
     def _check_plan(self, plan: FramePlan):
