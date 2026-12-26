@@ -1,6 +1,7 @@
 """Counted frames against a simulation of single electrons."""
 
 import math
+from dataclasses import replace
 from itertools import pairwise
 
 import equinox as eqx
@@ -359,13 +360,16 @@ def test_impossible_settings():
     """Fails if a trial of a fit scores with a register that cannot exist.
 
     A constructor does not see the leaves that a fit replaces. A read noise that is
-    negative or NaN must not pass for none. No frames give no counts.
+    negative or NaN must not pass for none. No frames give no counts. Also if a compiled
+    function cannot build a register with a traced gain on known hardware.
     """
     detector = _detector()
     charge = jnp.full(SHAPE, 2.0)
     data = jnp.ones((1, *SHAPE))
     score = eqx.filter_jit(lambda d, p: d.law(charge, p, 0).given(data, 0))
     assert score(detector, PLAN).status == 0
+    built = eqx.filter_jit(lambda gain: score(replace(detector, em_gain=gain), PLAN))
+    assert built(jnp.asarray(GAIN)) == score(detector, PLAN)
     for where, value in (
         (lambda d: d.hardware.read_noise_e_rms, jnp.nan),
         (lambda d: d.hardware.read_noise_e_rms, -READ),

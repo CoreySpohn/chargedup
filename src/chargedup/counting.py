@@ -12,6 +12,7 @@ from typing import ClassVar, NamedTuple, override
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.precision import require_float64
 from hwoutils.status import (
@@ -225,9 +226,8 @@ class CountingDetector(AbstractPixelArray):
         require_range("threshold_e", self.threshold_e, 0.0)
         if h.ipc is not None or type(h.readout) is not CoaddedReadout:
             raise ValueError("a register reads uncoupled pixels, frame by frame")
-        if is_concrete(h.excess_noise_factor_sq) and jnp.any(
-            h.excess_noise_factor_sq != 1
-        ):
+        excess = h.excess_noise_factor_sq
+        if is_concrete(excess) and np.any(np.asarray(excess) != 1):
             raise ValueError("the threshold removes the excess noise: leave it at one")
 
     def best_frame_time_s(self, electrons_per_s: ArrayLike) -> Array:
