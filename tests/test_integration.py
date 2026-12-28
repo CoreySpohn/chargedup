@@ -706,6 +706,24 @@ def test_integer_charge_keeps_fractional_taps():
     np.testing.assert_array_equal(apply_kernel(image, taps), [[0.5, 1.0, 0.5]])
 
 
+@pytest.mark.parametrize("taps", [[[0.1, 0, 0.3]], [[0.1], [0], [0.3]]])
+def test_a_window_of_pixels_that_couple_along_one_axis(taps):
+    """Fails if a window has another margin for such a coupling than its law expects.
+
+    The middle of nine pixels takes 0.1 and 0.3 of the charge of its two neighbors and
+    keeps 0.6 of its own.
+    """
+    ipc = InterpixelCapacitance(taps)
+    chip = Hardware(pixel_scale_arcsec=PIXEL, shape=(3, 3), ipc=ipc)
+    detector = IntegratingDetector(chip, origin_yx=(1, 1), shape=(1, 1))
+    charge = jnp.arange(9.0).reshape(3, 3)
+    law = detector.law(charge, FramePlan(1.0, 1), 0)
+    beside = charge[1] if len(taps) == 1 else charge[:, 1]
+    shares = np.array([0.3, 0.6, 0.1])
+    np.testing.assert_allclose(law.center, shares @ beside)
+    np.testing.assert_allclose(law.variance, shares**2 @ beside)
+
+
 def test_zero_fitted_well():
     """A fit cannot reduce a well capacity to zero."""
     detector = IntegratingDetector(

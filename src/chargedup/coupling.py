@@ -60,7 +60,7 @@ class InterpixelCapacitance(eqx.Module):
     conserved away from the array edge.
 
     Attributes:
-        neighbours: Taps ``(ky, kx)``, odd by odd, non-negative, whose centre
+        neighbours: Taps ``(k, k)``, odd by odd, non-negative, whose centre
             entry is zero (the center tap is implied).
         fitted_taps: Optional boolean mask of positions that may change in a fit,
             including taps that are currently zero.
@@ -74,15 +74,21 @@ class InterpixelCapacitance(eqx.Module):
 
         Args:
             neighbours: Taps ``(ky, kx)``, odd by odd. Whatever sits in the
-                center entry is replaced by zero.
+                center entry is replaced by zero. Taps along one axis are stored in a
+                square with zeros, since a window has one margin on all sides.
             fitted_taps: Boolean mask matching the taps. Declare every free
                 neighbor before tracing. The center depends on all of them.
         """
         taps = as_float_leaf(neighbours)
+        fitted = None if fitted_taps is None else jnp.asarray(fitted_taps)
         if taps.ndim == 2 and all(n % 2 == 1 for n in taps.shape):
             taps = taps.at[taps.shape[0] // 2, taps.shape[1] // 2].set(0.0)
+            rims = [((max(taps.shape) - n) // 2,) * 2 for n in taps.shape]
+            if fitted is not None and fitted.shape == taps.shape:
+                fitted = jnp.pad(fitted, rims)
+            taps = jnp.pad(taps, rims)
         self.neighbours = taps
-        self.fitted_taps = None if fitted_taps is None else jnp.asarray(fitted_taps)
+        self.fitted_taps = fitted
 
     def __check_init__(self):
         """Validate the support and the physical range of concrete taps.
