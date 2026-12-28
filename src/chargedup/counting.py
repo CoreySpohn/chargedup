@@ -349,6 +349,11 @@ class CountingDetector(AbstractPixelArray):
     def variance(self, charge: Array, plan: FramePlan) -> Array:
         return self.law(charge, plan, 0).moments()[1][0]
 
+    @override
+    def response_per_electron(self, charge: Array, plan: FramePlan) -> Array:
+        """The slope of the counts, since no pixel is coupled to another."""
+        return self.push_forward(jnp.ones_like(charge), charge, plan)
+
     def _tangent(self, charge, plan):
         """Moments of the counts and their slopes in the charge of the same pixel."""
         self._check_charge(charge)

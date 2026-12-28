@@ -134,6 +134,22 @@ class AbstractDetector(eqx.Module):
         return jax.jvp(read, (charge,), (added,))[1]
 
     @abstractmethod
+    def response_per_electron(self, charge: Array, plan: FramePlan) -> Array:
+        """Return what an electron adds to the whole record, by the pixel it falls on.
+
+        It is that before the coupling moves a part of it to the neighbors. Light that a
+        law couples itself, such as a pattern in ``priorities.SetLaw``, takes this.
+        ``push_forward`` has the coupling in it, and what that loses at an edge.
+
+        Args:
+            charge: All the charge about which the record is a line, on ``charge_grid``.
+            plan: Schedule of the read.
+
+        Returns:
+            Shares on ``charge_grid``, 0 where the array has no pixel.
+        """
+
+    @abstractmethod
     def noise(self, charge: Array, plan: FramePlan) -> GridNoise:
         """Return the independent variances of one read, for the law of a set of reads.
 
@@ -781,6 +797,12 @@ class IntegratingDetector(AbstractPixelArray):
         """Couple gathered charge and dark electrons before cutting the window."""
         known = ~is_unknown(self.status(charge, plan))
         return jnp.where(known, self._mean(charge, plan), jnp.nan)
+
+    @override
+    def response_per_electron(self, charge: Array, plan: FramePlan) -> Array:
+        """The share of the time that the readout reports, whatever the charge."""
+        reported = as_float_leaf(self.hardware.readout.effective_time_fraction)
+        return self._window(reported, self._reach)
 
     def charge_variance(self, charge: Array, plan: FramePlan) -> Array:
         """Independent variance in electrons squared on charge_grid before IPC."""

@@ -21,6 +21,7 @@ from chargedup import ChargeResponse, InterpixelCapacitance
 from chargedup import IntegratingDetector as Hardware
 from chargedup.coupling import apply_kernel
 from chargedup.integration import IntegratingDetector
+from chargedup.readout import RampReadout
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires float64")
 
@@ -722,6 +723,26 @@ def test_a_window_of_pixels_that_couple_along_one_axis(taps):
     shares = np.array([0.3, 0.6, 0.1])
     np.testing.assert_allclose(law.center, shares @ beside)
     np.testing.assert_allclose(law.variance, shares**2 @ beside)
+
+
+def test_an_electron_adds_the_same_before_the_coupling_in_every_pixel():
+    """Fails if what the coupling loses at an edge is taken off the electrons too.
+
+    A window of three pixels in the corner of an array of the same width: no pixel has
+    all of its neighbors, and the ramp reports the time between its first and last read.
+    """
+    ipc = InterpixelCapacitance([[0, 0.1, 0], [0.02, 0, 0.04], [0, 0.05, 0]])
+    chip = Hardware(
+        pixel_scale_arcsec=PIXEL, shape=(5, 1), ipc=ipc, readout=RampReadout(4)
+    )
+    detector = IntegratingDetector(chip, shape=(3, 1))
+    charge, plan = jnp.ones(detector.charge_grid.shape), FramePlan(1.0, 1)
+    adds = detector.response_per_electron(charge, plan)
+    expected = np.zeros((5, 3))
+    expected[1:, 1] = 3 / 4
+    np.testing.assert_array_equal(adds, expected)
+    seen = detector.push_forward(charge, charge, plan)
+    np.testing.assert_allclose(seen, detector.recorded(ipc.couple(adds)), rtol=1e-15)
 
 
 def test_zero_fitted_well():
