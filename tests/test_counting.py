@@ -360,8 +360,9 @@ def test_impossible_settings():
     """Fails if a trial of a fit scores with a register that cannot exist.
 
     A constructor does not see the leaves that a fit replaces. A read noise that is
-    negative or NaN must not pass for none. No frames give no counts. Also if a compiled
-    function cannot build a register with a traced gain on known hardware.
+    negative or NaN must not pass for none, nor 80 percent for a factor of 80. No frames
+    give no counts. Also if a compiled function cannot build a register with a traced
+    gain on known hardware, or builds one with an efficiency above one without a word.
     """
     detector = _detector()
     charge = jnp.full(SHAPE, 2.0)
@@ -370,12 +371,16 @@ def test_impossible_settings():
     assert score(detector, PLAN).status == 0
     built = eqx.filter_jit(lambda gain: score(replace(detector, em_gain=gain), PLAN))
     assert built(jnp.asarray(GAIN)) == score(detector, PLAN)
+    percent = eqx.filter_jit(lambda qe: score(_detector(qe=qe), PLAN))
+    assert percent(jnp.asarray(0.75)) == score(detector, PLAN)
+    assert percent(jnp.asarray(75.0)) == (-jnp.inf, INVALID_SETTING)
     for where, value in (
         (lambda d: d.hardware.read_noise_e_rms, jnp.nan),
         (lambda d: d.hardware.read_noise_e_rms, -READ),
         (lambda d: d.em_gain, jnp.inf),
         (lambda d: d.em_gain, 0.0),
         (lambda d: d.threshold_e, -1.0),
+        (lambda d: d.hardware.read_time_s, -1.0),
         (lambda d: d.hardware.clock_induced_charge_e_per_pixel_frame, -1e-3),
     ):
         trial = eqx.tree_at(where, detector, jnp.asarray(value))

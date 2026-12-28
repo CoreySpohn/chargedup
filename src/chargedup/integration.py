@@ -623,11 +623,15 @@ class AbstractPixelArray(AbstractDetector):
             (h.dark_current_e_per_pixel_s, 0.0, math.inf),
             (h.clock_induced_charge_e_per_pixel_frame, 0.0, 0.0 if ramp else math.inf),
             (h.read_noise_e_rms, 0.0, math.inf),
+            (h.read_time_s, 0.0, math.inf),
             (h.excess_noise_factor_sq, 1.0, math.inf if free_excess else 1.0),
             (h.survival_fraction, 0.0, 1.0),
             (plan.n_frames, 0.0, math.inf),
         ]
-        for x in (h.full_well_e, h.flat, plan.frame_time_s):
+        efficiency = h._qe if h._qe_curve is None else h._qe_curve.values
+        if efficiency is not None:
+            ranges.append((efficiency, 0.0, 1.0))
+        for x in (h.gain_e_per_dn, h.full_well_e, h.flat, plan.frame_time_s):
             if x is not None:
                 ranges.append((x, jnp.finfo(x.dtype).tiny, math.inf))
         if h.ipc is not None:
