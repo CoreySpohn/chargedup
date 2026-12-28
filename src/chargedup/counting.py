@@ -239,7 +239,7 @@ class CountingDetector(AbstractPixelArray):
         small change of the light in a given stretch of observatory time::
 
             frame = detector.best_frame_time_s(electrons_per_s)
-            plan = FramePlan(frame, total_s / (frame + read_s))
+            plan = FramePlan(frame, jnp.floor(total_s / (frame + read_s)))
 
         It treats each electron as adding a count on its own, with the chance that it
         passes the threshold through the register and the read noise. That is exact for
@@ -300,7 +300,7 @@ class CountingDetector(AbstractPixelArray):
         return CountingLaw(
             # No frames hold no charge, and then no counts.
             (total / jnp.where(frames > 0, frames, 1.0))[None],
-            (words | self._settings_status())[None],
+            (words | self._settings_status(plan))[None],
             frames,
             self.em_gain,
             self.threshold_e,

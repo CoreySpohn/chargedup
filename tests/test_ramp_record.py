@@ -413,6 +413,11 @@ def test_pixels_that_cannot_be_read():
         score = trial.law(charge, FramePlan(4 * FRAME_S, 1), 0).given(data, 0)
         assert score.log_prob == -jnp.inf and score.status & INVALID_SETTING
 
+    # A plan takes a traced number of ramps, and a read is of whole ones.
+    read = jax.jit(lambda n: detector.read_out(charge, FramePlan(4 * FRAME_S, n)))
+    np.testing.assert_allclose(read(1.0), [[30.0, 30.0]])
+    assert jnp.all(jnp.isnan(read(1.5)))
+
 
 @vv.case("detector-ramp", "code-verification")
 def test_a_ramp_that_fills_up_is_lost_unless_its_full_groups_are():

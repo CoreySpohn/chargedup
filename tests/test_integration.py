@@ -730,7 +730,7 @@ def test_zero_fitted_well():
         Hardware(shape=(5, 5), pixel_scale_arcsec=0.01, full_well_e=1.0)
     )
     fitted = eqx.tree_at(lambda d: d.hardware.full_well_e, detector, jnp.array(0.0))
-    assert fitted._settings_status() != 0
+    assert fitted._settings_status(FramePlan(1.0, 1)) != 0
 
 
 def test_saturation_follows_charge():

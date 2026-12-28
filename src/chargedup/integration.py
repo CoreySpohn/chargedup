@@ -608,8 +608,12 @@ class AbstractPixelArray(AbstractDetector):
         (light,) = jax.linear_transpose(integrate, shape)(charge_rows)
         return light
 
-    def _settings_status(self):
-        """Repeat the checks of the constructor on leaves that a fit has replaced."""
+    def _settings_status(self, plan):
+        """Repeat the checks of the constructors on numbers that they could not read.
+
+        A fit replaces a leaf without a constructor, and one in a compiled function
+        sees no numbers.
+        """
         h = self.hardware
         # The constructors fix the excess noise of ramps and counts, and allow a ramp
         # no clock-induced charge.
@@ -621,19 +625,18 @@ class AbstractPixelArray(AbstractDetector):
             (h.read_noise_e_rms, 0.0, math.inf),
             (h.excess_noise_factor_sq, 1.0, math.inf if free_excess else 1.0),
             (h.survival_fraction, 0.0, 1.0),
+            (plan.n_frames, 0.0, math.inf),
         ]
-        if h.full_well_e is not None:
-            ranges.append(
-                (h.full_well_e, jnp.finfo(h.full_well_e.dtype).tiny, math.inf)
-            )
-        if h.flat is not None:
-            ranges.append((h.flat, jnp.finfo(h.flat.dtype).tiny, math.inf))
+        for x in (h.full_well_e, h.flat, plan.frame_time_s):
+            if x is not None:
+                ranges.append((x, jnp.finfo(x.dtype).tiny, math.inf))
         if h.ipc is not None:
             ranges += [(h.ipc.neighbours, 0.0, 1.0), (h.ipc.neighbours.sum(), 0.0, 1.0)]
         good = [
             jnp.all(jnp.isfinite(x) & (x >= low) & (x <= high))
             for x, low, high in ranges
         ]
+        good.append(plan.n_frames == jnp.floor(plan.n_frames))
         word = jnp.where(jnp.all(jnp.stack(good)), 0, INVALID_SETTING)
         return word.astype(jnp.int32)
 
@@ -767,7 +770,7 @@ class IntegratingDetector(AbstractPixelArray):
         if isinstance(plan, FlaggedPlan):
             words |= jnp.where(jnp.any(plan.kept, axis=(0, 1)), 0, NO_SLOPE)
         filled = self._well_status(self._collected(charge, plan), plan)
-        return words | filled | self._settings_status()
+        return words | filled | self._settings_status(plan)
 
     @override
     def read_out(self, charge: Array, plan: FramePlan) -> Array:
@@ -837,7 +840,7 @@ class IntegratingDetector(AbstractPixelArray):
             return GridNoise(jnp.where(known, before, jnp.nan), read)
         # On charge_grid, a charge is unknown by itself. The kernel carries it to whom
         # it reaches.
-        known = jnp.isfinite(before) & (self._settings_status() == 0)
+        known = jnp.isfinite(before) & (self._settings_status(plan) == 0)
         return GridNoise(jnp.where(known, before, jnp.nan), read, ipc.kernel)
 
     @override
