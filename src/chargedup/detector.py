@@ -41,7 +41,7 @@ def _require_flat(flat: Array, support: ArrayLike | None) -> None:
             raise ValueError("flat must average to one over flat_support")
 
 
-class IntegratingDetector(eqx.Module):
+class DetectorHardware(eqx.Module):
     """The hardware of one detector that integrates charge.
 
     It holds the numbers and computes nothing about a frame:

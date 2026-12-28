@@ -15,7 +15,7 @@ from_a_data_sheet_to_a_frame
 
 ## The hardware and the laws
 
-`IntegratingDetector` holds the pixels and the electronics: size, quantum
+`DetectorHardware` holds the pixels and the electronics: size, quantum
 efficiency, dark current, clock-induced charge, read noise, response,
 inter-pixel capacitance (IPC), flat, gain and the readout, `CoaddedReadout` for
 whole frames or `RampReadout` for a fitted slope. It computes nothing about a

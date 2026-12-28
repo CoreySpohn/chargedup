@@ -12,11 +12,11 @@ from optixstuff import FramePlan
 
 from chargedup import (
     CoaddedReadout,
-    IntegratingDetector,
+    DetectorHardware,
     InterpixelCapacitance,
     RampReadout,
 )
-from chargedup.integration import IntegratingDetector as Recorder
+from chargedup.integration import IntegratingDetector
 
 pytestmark = pytest.mark.float64_only(reason="a recorded frame requires float64")
 
@@ -26,7 +26,7 @@ PATTERNS = [(3, 2, 1), (5, 4, 0), (4, 1, 3), (10, 1, 0)]  # groups, frames, drop
 
 def _detector(pattern, shape=(1, 1), read=0.0, dark=0.0, ipc=None):
     groups, frames, drops = pattern
-    hardware = IntegratingDetector(
+    hardware = DetectorHardware(
         pixel_scale_arcsec=0.02,
         shape=shape,
         read_noise_e_rms=read,
@@ -34,7 +34,7 @@ def _detector(pattern, shape=(1, 1), read=0.0, dark=0.0, ipc=None):
         ipc=ipc,
         readout=RampReadout(groups, frames, drops),
     )
-    return Recorder(hardware, 1)
+    return IntegratingDetector(hardware, 1)
 
 
 def _charge(rate, plan, shape=(1, 1)):
@@ -231,8 +231,8 @@ def test_t8_draws_follow_the_law_and_the_mutants_do_not(precision, case, ipc):
         assert abs(patch.var() / mutant_var - 1) > band
 
     # Mutant 2: the co-added law of the same plan.
-    coadded = Recorder(
-        IntegratingDetector(
+    coadded = IntegratingDetector(
+        DetectorHardware(
             pixel_scale_arcsec=0.02,
             shape=(1, 1),
             read_noise_e_rms=read,
@@ -291,14 +291,14 @@ def test_ramp_refuses_what_it_does_not_model(precision):
     with pytest.raises(ValueError, match="integer"):
         RampReadout(3.0)
     with pytest.raises(ValueError, match="clock-induced"):
-        IntegratingDetector(
+        DetectorHardware(
             pixel_scale_arcsec=0.02,
             shape=(1, 2),
             clock_induced_charge_e_per_pixel_frame=[[0.0, 0.01]],
             readout=RampReadout(3),
         )
     with pytest.raises(ValueError, match="excess noise"):
-        IntegratingDetector(
+        DetectorHardware(
             pixel_scale_arcsec=0.02,
             shape=(1, 1),
             excess_noise_factor_sq=1.2,

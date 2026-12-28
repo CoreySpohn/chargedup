@@ -12,8 +12,8 @@ from optixstuff import FramePlan
 from optixstuff.light import Image
 
 import chargedup.coupling as coupling_module
-from chargedup import IntegratingDetector, InterpixelCapacitance
-from chargedup.integration import IntegratingDetector as Recorder
+from chargedup import DetectorHardware, InterpixelCapacitance
+from chargedup.integration import IntegratingDetector
 
 pytestmark = pytest.mark.float64_only(reason="a recorded frame requires float64")
 
@@ -110,8 +110,8 @@ def test_t5_marginal_variance_and_correlated_draws(precision):
     mean_e = 40.0
     n = 300
     ipc = InterpixelCapacitance(TAPS)
-    detector = Recorder(
-        IntegratingDetector(pixel_scale_arcsec=0.02, shape=(n, n), ipc=ipc), 1
+    detector = IntegratingDetector(
+        DetectorHardware(pixel_scale_arcsec=0.02, shape=(n, n), ipc=ipc), 1
     )
     charge = jnp.full((n, n), mean_e, dtype=precision)
     plan = FramePlan(1.0, 1)
@@ -190,14 +190,14 @@ def test_t7_gradients_reach_the_coupling_and_the_flat(precision):
     flat0 = jnp.linspace(0.9, 1.1, 42).reshape(6, 7)
     flat0 = flat0 / flat0.mean()
 
-    hardware = IntegratingDetector(
+    hardware = DetectorHardware(
         pixel_scale_arcsec=0.02,
         shape=(6, 7),
         ipc=InterpixelCapacitance(open_taps),
         flat=flat0,
         read_noise_e_rms=2.0,
     )
-    template = Recorder(hardware, 1)
+    template = IntegratingDetector(hardware, 1)
     cells = template.cells()
     # Ten electrons per second on every pixel of 0.02 arcsec.
     light = Image(jnp.full(cells.shape, 10 / 0.02**2), 0, cells, (), "density", 2.0)

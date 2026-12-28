@@ -17,8 +17,7 @@ from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, Image
 from priorities import INVALID_VARIANCE, Gaussian, GridNoise, SetLaw
 from scipy.special import sici
 
-from chargedup import ChargeResponse, InterpixelCapacitance
-from chargedup import IntegratingDetector as Hardware
+from chargedup import ChargeResponse, DetectorHardware, InterpixelCapacitance
 from chargedup.coupling import apply_kernel
 from chargedup.integration import IntegratingDetector
 from chargedup.readout import RampReadout
@@ -43,7 +42,7 @@ def _detector(shape=SHAPE, *, offset_e=0.0, oversample=2, **effects):
         gain_e_per_dn=2.5,
     )
     return IntegratingDetector(
-        Hardware(pixel_scale_arcsec=PIXEL, shape=shape, **(defaults | effects)),
+        DetectorHardware(pixel_scale_arcsec=PIXEL, shape=shape, **(defaults | effects)),
         oversample,
         offset_e=offset_e,
     )
@@ -114,7 +113,9 @@ def test_sinc_spot(samples, cutoff, limit):
     sampling. Without a guard the error reaches percent levels. At two
     samples require 1e-8 in the interior for three subpixel phases.
     """
-    d = IntegratingDetector(Hardware(pixel_scale_arcsec=PIXEL, shape=(32, 32)), samples)
+    d = IntegratingDetector(
+        DetectorHardware(pixel_scale_arcsec=PIXEL, shape=(32, 32)), samples
+    )
     grid = d.cells()
     x, y = grid.coordinates()
     centers = np.array([-0.47, 0.0, 0.2, 16.0, 16.5])
@@ -154,7 +155,9 @@ def test_a_dark_hole_beside_bright_light(samples, whole, part):
     holds zero. The first pixel beside it is marked and no other, and ``part`` is the
     largest error of the rest.
     """
-    d = IntegratingDetector(Hardware(pixel_scale_arcsec=PIXEL, shape=(5, 44)), samples)
+    d = IntegratingDetector(
+        DetectorHardware(pixel_scale_arcsec=PIXEL, shape=(5, 44)), samples
+    )
     grid = d.cells()
     x = np.asarray(grid.coordinates().x) / PIXEL
     at = np.arange(44) - 21.5
@@ -202,7 +205,7 @@ def test_the_end_of_bright_light_stays_far_from_a_dark_hole(samples, limit):
         return (sici(2 * np.pi * u)[0] / np.pi - u * np.sinc(u) ** 2) @ height / cutoff
 
     for width in (64, 120):
-        hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=(32, width))
+        hardware = DetectorHardware(pixel_scale_arcsec=PIXEL, shape=(32, width))
         d = IntegratingDetector(hardware, samples)
         x = np.asarray(d.cells().coordinates().x) / PIXEL
         at = np.arange(width) - (width - 1) / 2
@@ -645,7 +648,7 @@ def test_a_bright_pixel_scatters_as_its_light():
     million electrons, 11 percent at 1e7 and 32 percent at 1e9.
     """
     plain = dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0, qe=1.0)
-    hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=(3, 3), **plain)
+    hardware = DetectorHardware(pixel_scale_arcsec=PIXEL, shape=(3, 3), **plain)
     detector, plan = IntegratingDetector(hardware), FramePlan(10.0, 1)
     keys = jax.random.split(jax.random.key(3), 40_000)
 
@@ -715,7 +718,7 @@ def test_a_window_of_pixels_that_couple_along_one_axis(taps):
     keeps 0.6 of its own.
     """
     ipc = InterpixelCapacitance(taps)
-    chip = Hardware(pixel_scale_arcsec=PIXEL, shape=(3, 3), ipc=ipc)
+    chip = DetectorHardware(pixel_scale_arcsec=PIXEL, shape=(3, 3), ipc=ipc)
     detector = IntegratingDetector(chip, origin_yx=(1, 1), shape=(1, 1))
     charge = jnp.arange(9.0).reshape(3, 3)
     law = detector.law(charge, FramePlan(1.0, 1), 0)
@@ -732,7 +735,7 @@ def test_an_electron_adds_the_same_before_the_coupling_in_every_pixel():
     all of its neighbors, and the ramp reports the time between its first and last read.
     """
     ipc = InterpixelCapacitance([[0, 0.1, 0], [0.02, 0, 0.04], [0, 0.05, 0]])
-    chip = Hardware(
+    chip = DetectorHardware(
         pixel_scale_arcsec=PIXEL, shape=(5, 1), ipc=ipc, readout=RampReadout(4)
     )
     detector = IntegratingDetector(chip, shape=(3, 1))
@@ -748,7 +751,7 @@ def test_an_electron_adds_the_same_before_the_coupling_in_every_pixel():
 def test_zero_fitted_well():
     """A fit cannot reduce a well capacity to zero."""
     detector = IntegratingDetector(
-        Hardware(shape=(5, 5), pixel_scale_arcsec=0.01, full_well_e=1.0)
+        DetectorHardware(shape=(5, 5), pixel_scale_arcsec=0.01, full_well_e=1.0)
     )
     fitted = eqx.tree_at(lambda d: d.hardware.full_well_e, detector, jnp.array(0.0))
     assert fitted._settings_status(FramePlan(1.0, 1)) != 0
@@ -763,7 +766,9 @@ def test_saturation_follows_charge():
     taps = np.array([[0.0, 0.0, 0.0], [0.0, 0.8, 0.2], [0.0, 0.0, 0.0]])
     ipc = InterpixelCapacitance.from_kernel(taps)
     detector = IntegratingDetector(
-        Hardware(shape=(5, 5), pixel_scale_arcsec=0.01, full_well_e=1.0, ipc=ipc)
+        DetectorHardware(
+            shape=(5, 5), pixel_scale_arcsec=0.01, full_well_e=1.0, ipc=ipc
+        )
     )
     charge = jnp.zeros(detector.charge_grid.shape).at[2, 2].set(2.0)
     expected = np.zeros((5, 5), int)

@@ -14,8 +14,7 @@ from optixstuff.light import Image
 from priorities.testing import KS_SCALE, check_law, check_shifts
 from scipy.stats import norm
 
-from chargedup import IntegratingDetector as Hardware
-from chargedup import InterpixelCapacitance, RampReadout
+from chargedup import DetectorHardware, InterpixelCapacitance, RampReadout
 from chargedup.integration import INVALID_SETTING, NO_SLOPE, IntegratingDetector
 from chargedup.readout import FlaggedPlan
 
@@ -31,7 +30,7 @@ RAMPS = 2
 def _detector(shape, *, pattern=PATTERN, ratio=0.0, read=8.0, **effects):
     readout = RampReadout(*pattern, ratio)
     settings = dict(read_noise_e_rms=read, readout=readout) | effects
-    hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=shape, **settings)
+    hardware = DetectorHardware(pixel_scale_arcsec=PIXEL, shape=shape, **settings)
     return IntegratingDetector(hardware)
 
 

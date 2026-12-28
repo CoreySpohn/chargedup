@@ -19,8 +19,12 @@ from scipy.integrate import quad_vec
 from scipy.special import i0e, i1e, ndtr
 from scipy.stats import binom
 
-from chargedup import ChargeResponse, InterpixelCapacitance, RampReadout
-from chargedup import IntegratingDetector as Hardware
+from chargedup import (
+    ChargeResponse,
+    DetectorHardware,
+    InterpixelCapacitance,
+    RampReadout,
+)
 from chargedup._emccd import count_logs
 from chargedup.counting import CountingDetector, CountingLaw
 from chargedup.integration import INVALID_SETTING
@@ -44,7 +48,9 @@ def _detector(em_gain=GAIN, threshold_e=THRESHOLD, **effects):
         read_noise_e_rms=READ,
         qe=0.75,
     )
-    hardware = Hardware(pixel_scale_arcsec=PIXEL, shape=SHAPE, **(defaults | effects))
+    hardware = DetectorHardware(
+        pixel_scale_arcsec=PIXEL, shape=SHAPE, **(defaults | effects)
+    )
     return CountingDetector(hardware, 2, em_gain=em_gain, threshold_e=threshold_e)
 
 
@@ -517,7 +523,7 @@ def test_frame_time_at_high_read_noise():
     from scipy.special import erfcx
 
     detector = CountingDetector(
-        Hardware(pixel_scale_arcsec=0.01, shape=(5, 5), read_noise_e_rms=50.0),
+        DetectorHardware(pixel_scale_arcsec=0.01, shape=(5, 5), read_noise_e_rms=50.0),
         em_gain=1.0,
         threshold_e=0.0,
     )

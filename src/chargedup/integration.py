@@ -37,7 +37,7 @@ from optixstuff import Image as SampledImage
 from optixstuff.light import Image
 from priorities import AbstractLaw, Gaussian, GridNoise, SetLaw
 
-from chargedup.detector import IntegratingDetector as Hardware
+from chargedup.detector import DetectorHardware
 from chargedup.readout import CoaddedReadout, FlaggedPlan, RampReadout
 from chargedup.response import ChargeResponse, sample_pixels
 
@@ -291,7 +291,7 @@ class AbstractPixelArray(AbstractDetector):
             That scale stays the nominal one for code that needs one number.
     """
 
-    hardware: Hardware
+    hardware: DetectorHardware
     oversample: int = eqx.field(default=1, static=True, converter=index)
     origin_yx: tuple[int, int] = eqx.field(
         default=(0, 0),

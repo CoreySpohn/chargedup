@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from chargedup import ChargeResponse, IntegratingDetector, InterpixelCapacitance
+from chargedup import ChargeResponse, DetectorHardware, InterpixelCapacitance
 
 PIXEL = 0.02  # arcsec
 PITCH_UM = (18.0, 18.0)
@@ -31,7 +31,7 @@ def _detector(**kwargs):
         flat=_flat(),
     )
     base.update(kwargs)
-    return IntegratingDetector(**base)
+    return DetectorHardware(**base)
 
 
 def test_margin_is_static_and_counts_diffusion_and_coupling():
@@ -61,7 +61,7 @@ def test_margin_is_static_and_counts_diffusion_and_coupling():
     with pytest.raises(ValueError, match="exceeds max_sigma_um"):
         ChargeResponse(SIGMA_UM, SIGMA_UM / 2)
     traced = jax.jit(
-        lambda s: IntegratingDetector(
+        lambda s: DetectorHardware(
             pixel_scale_arcsec=PIXEL,
             shape=SHAPE,
             response=ChargeResponse(s),

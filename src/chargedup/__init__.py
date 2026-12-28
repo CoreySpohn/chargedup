@@ -6,7 +6,7 @@ of a recorded frame.
 
 from chargedup._version import __version__
 from chargedup.coupling import InterpixelCapacitance
-from chargedup.detector import IntegratingDetector
+from chargedup.detector import DetectorHardware
 from chargedup.readout import AbstractReadout, CoaddedReadout, RampReadout
 from chargedup.response import ChargeResponse
 
@@ -14,7 +14,7 @@ __all__ = [
     "AbstractReadout",
     "ChargeResponse",
     "CoaddedReadout",
-    "IntegratingDetector",
+    "DetectorHardware",
     "InterpixelCapacitance",
     "RampReadout",
     "__version__",

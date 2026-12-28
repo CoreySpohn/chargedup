@@ -6,7 +6,7 @@ compares the two ways to read a faint pixel.
 
 ## The data sheet
 
-`chargedup.IntegratingDetector` holds what the sheet says, and nothing more. The numbers here are
+`chargedup.DetectorHardware` holds what the sheet says, and nothing more. The numbers here are
 round ones, like those of the sensors that are planned for faint light.
 
 ```python
@@ -16,9 +16,9 @@ jax.config.update("jax_enable_x64", True)
 
 import jax.numpy as jnp
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 
-chip = Hardware(
+chip = DetectorHardware(
     pixel_scale_arcsec=0.007,  # what one pixel sees on the sky, in arcsec and not in mas
     shape=(100, 100),  # rows, columns
     qe=0.9,  # electrons for each photon
@@ -29,8 +29,7 @@ chip = Hardware(
 ```
 
 A quantum efficiency that changes with the wavelength goes into `qe_curve`, as wavelengths in nm
-and values between 0 and 1. A name in a script is free, and `Hardware` is a good one, because the
-next class is called `IntegratingDetector` too.
+and values between 0 and 1.
 
 ## A reader for the chip
 
@@ -38,7 +37,7 @@ The chip says nothing about how its frames are made. That is the job of a second
 takes the chip. `chargedup.integration.IntegratingDetector` adds up all electrons of a pixel, as
 a normal camera does:
 
-```python
+```python continuation
 from chargedup.integration import IntegratingDetector
 
 camera = IntegratingDetector(chip)
@@ -51,7 +50,7 @@ This object, and not the chip, goes into an observatory of
 
 An exposure is a number of frames of some length. Here it is an hour in 36 frames of 100 s:
 
-```python
+```python continuation
 from optixstuff import FramePlan
 
 plan = FramePlan(frame_time_s=100.0, n_frames=36)
@@ -61,7 +60,7 @@ dark = camera.dark_charge(plan)
 The dark current runs all the time, and the clock-induced charge comes once in each frame. By
 hand that is 3e-5 x 3600 = 0.108 and 1e-3 x 36 = 0.036 electrons, 0.144 in all:
 
-```python
+```python continuation
 by_hand = 3e-5 * 3600 + 1e-3 * 36
 assert abs(float(dark[0, 0]) - by_hand) < 1e-12
 ```
@@ -71,7 +70,7 @@ assert abs(float(dark[0, 0]) - by_hand) < 1e-12
 `draw` takes the mean number of electrons that the light leaves in each pixel, and draws what the
 camera reports. Give every pixel 5 electrons in the hour:
 
-```python
+```python continuation
 light = jnp.full((100, 100), 5.0)
 frame = camera.draw(jax.random.key(0), light, plan)
 ```
@@ -80,7 +79,7 @@ The ten thousand pixels scatter for two reasons. Electrons come at random, so a 
 scatters by $\sqrt N$. And each of the 36 reads adds a noise of 2 electrons. The variances add up
 to 5.144 + 36 x 4 = 149, a scatter of 12.2 electrons:
 
-```python
+```python continuation
 scatter = np.sqrt(5.144 + 36 * 2.0**2)
 assert abs(float(frame.std()) / scatter - 1) < 0.03
 assert np.isclose(float(camera.variance(light, plan)[0, 0]), scatter**2)
@@ -93,7 +92,7 @@ The light is 5 electrons and its noise is 12. Nearly all of this noise comes fro
 One way out is to read less often. One frame of an hour has one read, and a scatter of
 $\sqrt{5.109 + 4} = 3$ electrons:
 
-```python
+```python continuation
 once = FramePlan(frame_time_s=3600.0, n_frames=1)
 assert np.isclose(float(camera.variance(light, once)[0, 0]), 5 + 0.108 + 0.001 + 4.0)
 ```
@@ -102,10 +101,10 @@ In space a frame of an hour is hit by many cosmic rays. The other way out multip
 in front of the read, a thousand times here, so that a single one stands far above the noise. Then a
 frame is only asked whether it holds an electron: does the pixel pass a threshold?
 
-```python
+```python continuation
 from chargedup.counting import CountingDetector
 
-multiplying = Hardware(
+multiplying = DetectorHardware(
     pixel_scale_arcsec=0.007,
     shape=(100, 100),
     qe=0.9,
@@ -122,7 +121,7 @@ single one is random and stays below 300 in a quarter of all cases, $1 - e^{-0.3
 electron in a frame adds nothing. What is left is still far better. Compare the light over the
 noise, with the slope of the counts for the counter:
 
-```python
+```python continuation
 def signal_to_noise(detector, plan):
     """Five electrons of light over the scatter of one pixel."""
     mean = detector.read_out(light, plan) - detector.read_out(0 * light, plan)
@@ -141,7 +140,7 @@ How long should a frame of a counter be? A short one holds mostly clock-induced 
 one two electrons that count once. `best_frame_time_s` finds the length between the two for a rate
 of light, here that of our pixel:
 
-```python
+```python continuation
 best_s = float(counter.best_frame_time_s(5.0 / 3600.0))
 print(f"best frame: {best_s:.0f} s")
 ```
@@ -151,7 +150,7 @@ print(f"best frame: {best_s:.0f} s")
 Do not change a chip with `dataclasses.replace`, which stops with an error about `_qe`. Make a new
 one, or put a value into a copy:
 
-```python
+```python continuation
 import equinox as eqx
 
 noisier = eqx.tree_at(lambda c: c.hardware.read_noise_e_rms, camera, jnp.array(3.0))
