@@ -258,7 +258,11 @@ class CountingDetector(AbstractPixelArray):
         h = self.hardware
         rate = jnp.asarray(electrons_per_s)
         require_float64("the best frame time", rate)
-        total = rate + h.dark_current_e_per_pixel_s
+        dark = h.dark_current_e_per_pixel_s
+        cic = h.clock_induced_charge_e_per_pixel_frame
+        total = rate + (self._window(dark, 0) if dark.ndim else dark)
+        if cic.ndim:
+            cic = self._window(cic, 0)
         noise = h.read_noise_e_rms
         noisy = noise > 0
         scaled = self.threshold_e / jnp.where(noisy, noise, 1.0)
@@ -270,7 +274,7 @@ class CountingDetector(AbstractPixelArray):
         passes = jnp.exp(log_pass - jnp.log1p(-false))
         # In one frame: c counts that no light makes, and u from the light. A read adds
         # the time in which v would have come.
-        c = passes * h.clock_induced_charge_e_per_pixel_frame - jnp.log1p(-false)
+        c = passes * cic - jnp.log1p(-false)
         per_s = passes * total
         v = per_s * (0.0 if h.overlaps_read else h.read_time_s)
 

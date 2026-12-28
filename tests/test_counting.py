@@ -485,6 +485,22 @@ def test_the_best_frame_time_against_a_search_of_the_exact_law(case):
     assert noise(chosen[None])[0] <= 1.01 * jnp.nanmin(searched)
 
 
+def test_frame_time_uses_the_recorded_window():
+    """Dark current and clock charge must come from the selected pixel."""
+    values = jnp.arange(4.0).reshape(2, 2)
+    hardware = DetectorHardware(
+        shape=(2, 2),
+        pixel_scale_arcsec=1.0,
+        dark_current_e_per_pixel_s=values,
+        clock_induced_charge_e_per_pixel_frame=0.01 * values,
+    )
+    full = CountingDetector(hardware, em_gain=1.0, threshold_e=0.0)
+    window = replace(full, shape=(1, 1), origin_yx=(1, 1))
+    got = window.best_frame_time_s(jnp.ones((1, 1)))
+    assert got.shape == (1, 1)
+    np.testing.assert_allclose(got, full.best_frame_time_s(jnp.ones((2, 2)))[1:, 1:])
+
+
 def test_the_best_frame_time_of_an_ideal_register():
     """Closed form without threshold, read noise or dark: (1 - u) exp(u) = exp(-c).
 
