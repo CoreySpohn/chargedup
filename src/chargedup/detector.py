@@ -209,9 +209,7 @@ class DetectorHardware(eqx.Module):
             if not all(math.isfinite(p) and p > 0 for p in pitch):
                 raise ValueError("pixel_pitch_um must be finite and positive")
         if self.gain_e_per_dn.shape != ():
-            raise ValueError(
-                "gain_e_per_dn must be a scalar"
-            )
+            raise ValueError("gain_e_per_dn must be a scalar")
         require_range("gain_e_per_dn", self.gain_e_per_dn, 0.0, open_low=True)
         if self.full_well_e is not None:
             require_range("full_well_e", self.full_well_e, 0.0, open_low=True)
