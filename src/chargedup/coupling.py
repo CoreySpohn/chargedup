@@ -84,10 +84,11 @@ class InterpixelCapacitance(eqx.Module):
         fitted = None if fitted_taps is None else jnp.asarray(fitted_taps)
         if taps.ndim == 2 and all(n % 2 == 1 for n in taps.shape):
             taps = taps.at[taps.shape[0] // 2, taps.shape[1] // 2].set(0.0)
-            rims = [((max(taps.shape) - n) // 2,) * 2 for n in taps.shape]
-            if fitted is not None and fitted.shape == taps.shape:
-                fitted = jnp.pad(fitted, rims)
-            taps = jnp.pad(taps, rims)
+            if taps.shape[0] != taps.shape[1]:
+                rims = [((max(taps.shape) - n) // 2,) * 2 for n in taps.shape]
+                if fitted is not None and fitted.shape == taps.shape:
+                    fitted = jnp.pad(fitted, rims)
+                taps = jnp.pad(taps, rims)
         self.neighbours = taps
         self.fitted_taps = fitted
 
