@@ -19,6 +19,7 @@ classifiers = [
 dependencies = [
     "equinox>=0.13.2",
     "numpy>=2.2",
+    "scipy>=1.15",
     "hwoutils>=3.0.0",
     "optixstuff>=8.0.0",
     "priorities",

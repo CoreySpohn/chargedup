@@ -197,3 +197,28 @@ range if that is known. A pixel that holds more, and every pixel coupled to it, 
 charge per frame, so a random fluctuation above the limit does not change the status.
 For a ramp flagged with `chargedup.readout.FlaggedPlan(frame_time_s, bad, jump)` the
 check stops at the last group used. Without a capacity the detector skips this check.
+
+## The variance of a mean of ramps
+
+To check the photon variance, subtract disjoint pairs of equal integrations
+at fixed illumination. For a mean of `n` integrations, divide each difference
+by `sqrt(2 n)`. Supply the read, shot, and shared row variances of the mean
+in electrons squared. The two light levels here give variances of 2 and 4.
+After accounting for the read variance of 1, the extra floor is 1 and the
+shot multiplier is 2.
+
+```python
+import numpy as np
+from chargedup import fit_pair_variance
+
+shot = np.tile([0.0, 1.0], (3, 4))
+one = np.sqrt(2 + 2 * shot)
+diff = np.stack([one, -one])  # already normalized
+fit, errors = fit_pair_variance(
+    diff, np.ones_like(shot, bool), np.ones_like(shot), shot, 0
+)
+print(np.round(fit, 3))  # [2. 1.]
+```
+
+The errors assume the retained pixels and input variances are known.
+A parameter at zero has no symmetric error.

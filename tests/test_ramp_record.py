@@ -14,7 +14,12 @@ from optixstuff.light import Image
 from priorities.testing import KS_SCALE, check_law, check_shifts
 from scipy.stats import norm
 
-from chargedup import DetectorHardware, InterpixelCapacitance, RampReadout
+from chargedup import (
+    DetectorHardware,
+    InterpixelCapacitance,
+    RampReadout,
+    fit_pair_variance,
+)
 from chargedup.integration import INVALID_SETTING, NO_SLOPE, IntegratingDetector
 from chargedup.readout import FlaggedPlan
 
@@ -443,3 +448,46 @@ def test_a_ramp_that_fills_up_is_lost_unless_its_full_groups_are():
         assert np.all(np.isnan(mean[~kept]))
         status = detector.status(charge, FramePlan(4 * FRAME_S, 2))
         np.testing.assert_array_equal(status, [[whole] * 3])
+
+
+def test_shot_and_floor_from_two_levels():
+    """Fails if differences are halved twice or one level identifies two variances.
+
+    The solver stops at 1e-10 in the mean loss, quadratic near this minimum.
+    """
+    shot = np.tile([0.0, 1.0], (3, 4))
+    good = np.ones_like(shot, bool)
+    read = np.ones_like(shot)
+    one = np.sqrt(2 + 2 * shot)
+    diff = np.stack([one, -one])
+    fit, errors = fit_pair_variance(diff, good, read, shot, 0)
+    np.testing.assert_allclose(fit, [2, 1], atol=2e-5, rtol=0)
+    # Each level has 24 samples, so its variance estimate has variance 2 v^2 / 24.
+    np.testing.assert_allclose(errors, np.sqrt([20 / 12, 4 / 12]), atol=2e-5, rtol=0)
+    with pytest.raises(ValueError, match="singular"):
+        fit_pair_variance(diff, good, read, read, 0)
+
+
+def test_floor_at_zero_has_no_symmetric_error():
+    """Fails if excluded samples enter the fit or a bound has a symmetric error."""
+    shot = np.array([[0.0, 1.0, 2.0]])
+    diff = np.array([[[0.0, 2.0, np.nan]]])
+    fit, errors = fit_pair_variance(diff, shot < 2, np.ones_like(shot), shot, 0)
+    assert fit[1] == 0 and errors[1] is None
+    assert fit[0] == pytest.approx(3, abs=2e-5)
+
+
+def test_shared_row_variance_is_counted_once():
+    """Fails if the row determinant or off-diagonal precision drops out.
+
+    These differences have second moment [[3, 1], [1, 5]], so removing a
+    common variance of 1 leaves 2 and 4. The precision is [[5, -1], [-1, 3]]
+    divided by 14. Its squared entries give information [[9, 10], [10, 36]]
+    divided by 196. Allow the square root of the solver's loss tolerance twice.
+    """
+    diff = np.array([[[np.sqrt(6), np.sqrt(2 / 3)]], [[0, np.sqrt(28 / 3)]]])
+    fit, errors = fit_pair_variance(diff, [[True, True]], [[1, 1]], [[0, 1]], 1)
+    np.testing.assert_allclose(fit, [2, 1], rtol=0, atol=2e-5)
+    np.testing.assert_allclose(
+        errors, np.sqrt(np.array([36, 9]) * 196 / 224), rtol=0, atol=2e-5
+    )
