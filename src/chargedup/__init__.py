@@ -1,4 +1,4 @@
-"""chargedup -- Detector physics for the HWO simulation suite.
+"""chargedup -- Detector physics for coronagraph simulation.
 
 Pixel response, inter-pixel capacitance, flat field, gain and readout, and the law
 of a recorded frame.

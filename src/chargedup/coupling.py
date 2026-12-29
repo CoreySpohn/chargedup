@@ -18,7 +18,8 @@ def apply_kernel(image: Array, kernel: Array) -> Array:
     ``(cy, cx)`` the centre tap, so an impulse becomes the kernel itself, not its
     transpose: ``kernel[a, b]`` is the share of a pixel's charge that lands at
     row offset ``a - cy`` and column offset ``b - cx``. Charge that would leave
-    the array is lost; carry one native pixel of margin and crop after.
+    the array is lost; carry a margin of ``ky // 2`` rows and ``kx // 2`` columns
+    (one pixel for a 3 by 3 kernel, two for 5 by 5) and crop after.
 
     Args:
         image: Array of shape ``(..., ny, nx)``.

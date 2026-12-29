@@ -191,9 +191,10 @@ class CountingDetector(AbstractPixelArray):
     deviations needs ``law`` below about 1,000 counts in the sum.
 
     A frame counts once, whatever it holds. So a bright pixel has nothing left to say
-    long before it fills up: at 5 electrons all but 1 percent of the frames count, and
-    above 35 ``status`` is ``HEAD_ACCURACY``. ``full_well_e`` of the hardware matters
-    where it is less than that, as for a register that overflows.
+    long before it fills up: at 5 electrons and a threshold of 0.3 times the gain all
+    but 2 percent of the frames count, and above 35 ``status`` is ``HEAD_ACCURACY``.
+    ``full_well_e`` of the hardware matters where it is less than that, as for a
+    register that overflows.
 
     The mean bends where a frame often holds two electrons. ``pull_back`` follows its
     tangent at the given charge, which should hold all the light but the planet's. The
@@ -253,7 +254,8 @@ class CountingDetector(AbstractPixelArray):
                 band, or a map that broadcasts against the dark current.
 
         Returns:
-            Seconds, shaped like the rate. Infinite where no electron arrives.
+            Seconds, in the broadcast shape of the rate, the dark current and the
+            clock-induced charge. Infinite where no electron arrives.
         """
         h = self.hardware
         rate = jnp.asarray(electrons_per_s)

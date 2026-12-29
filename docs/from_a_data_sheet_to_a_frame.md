@@ -7,12 +7,12 @@ compares the two ways to read a faint pixel.
 ## The data sheet
 
 `chargedup.DetectorHardware` holds what the sheet says, and nothing more. The numbers here are
-round ones, like those of the sensors that are planned for faint light.
+round ones.
 
 ```python
 import jax
 
-jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_enable_x64", True)  # every detector here needs float64
 
 import jax.numpy as jnp
 import numpy as np
@@ -29,13 +29,17 @@ chip = DetectorHardware(
 ```
 
 A quantum efficiency that changes with the wavelength goes into `qe_curve`, as wavelengths in nm
-and values between 0 and 1.
+and values between 0 and 1. No detector here applies the QE to the light. Whoever turns photons
+into electrons multiplies them by `quantum_yield(wavelength_nm)` of the detector below, which is
+the survival fraction times the QE. A constant `qe`, `survival_fraction` and `gain_e_per_dn` are
+scalars. A `flat` is positive and averages to one, to 1e-6, over `flat_support`, which is every
+pixel by default. A pixel `response` needs `pixel_pitch_um`.
 
 ## A reader for the chip
 
-The chip says nothing about how its frames are made. That is the job of a second object, which
-takes the chip. `chargedup.integration.IntegratingDetector` adds up all electrons of a pixel, as
-a normal camera does:
+The chip holds its readout, a sum of whole frames by default, but it computes no frame. That is
+the job of a second object, which takes the chip. `chargedup.integration.IntegratingDetector`
+adds up all electrons of a pixel, as a normal camera does:
 
 ```python continuation
 from chargedup.integration import IntegratingDetector
@@ -48,7 +52,9 @@ This object, and not the chip, goes into an observatory of
 
 ## Electrons that are not light
 
-An exposure is a number of frames of some length. Here it is an hour in 36 frames of 100 s:
+An exposure is a number of frames of some length. `FramePlan` comes from `optixstuff`, a package
+that `chargedup` needs: `frame_time_s` is the length of one frame in seconds, and `n_frames` is a
+whole number of frames. Here the exposure is an hour in 36 frames of 100 s:
 
 ```python continuation
 from optixstuff import FramePlan
@@ -68,7 +74,12 @@ assert abs(float(dark[0, 0]) - by_hand) < 1e-12
 ## A frame and its noise
 
 `draw` takes the mean number of electrons that the light leaves in each pixel, and draws what the
-camera reports. Give every pixel 5 electrons in the hour:
+camera reports, in electrons. The mean comes from `gather`. It takes the light as an `optixstuff`
+image of electrons per square arcsec, sampled on `camera.cells()` with a declared cutoff, applies
+the pixel response and the flat, and gives the charge on `camera.charge_grid`. An array made by
+hand, as here, gets neither the response nor the flat. To turn a frame into data numbers, divide it
+by `gain_e_per_dn` of the chip, and a variance by its square. Give every pixel 5 electrons in the
+hour:
 
 ```python continuation
 light = jnp.full((100, 100), 5.0)
@@ -89,8 +100,8 @@ The light is 5 electrons and its noise is 12. Nearly all of this noise comes fro
 
 ## Fewer reads, or none that matter
 
-One way out is to read less often. One frame of an hour has one read, and a scatter of
-$\sqrt{5.109 + 4} = 3$ electrons:
+One way out is to read less often. One frame of an hour has one read and clock-induced charge only
+once. Its scatter is $\sqrt{5 + 0.108 + 0.001 + 4} = 3.02$ electrons:
 
 ```python continuation
 once = FramePlan(frame_time_s=3600.0, n_frames=1)
@@ -98,8 +109,9 @@ assert np.isclose(float(camera.variance(light, once)[0, 0]), 5 + 0.108 + 0.001 +
 ```
 
 In space a frame of an hour is hit by many cosmic rays. The other way out multiplies the electrons
-in front of the read, a thousand times here, so that a single one stands far above the noise. Then a
-frame is only asked whether it holds an electron: does the pixel pass a threshold?
+in an electron-multiplying register in front of the read, a thousand times here, so that a single
+one stands far above the noise. Then a frame is only asked whether it holds an electron: does the
+pixel pass a threshold?
 
 ```python continuation
 from chargedup.counting import CountingDetector
@@ -116,10 +128,12 @@ counter = CountingDetector(multiplying, em_gain=1000.0, threshold_e=300.0)
 counts = counter.draw(jax.random.key(0), light, plan)
 ```
 
-The record is now a number of frames that counted. Some electrons are lost, because the gain of a
-single one is random and stays below 300 in a quarter of all cases, $1 - e^{-0.3} = 0.26$. A second
-electron in a frame adds nothing. What is left is still far better. Compare the light over the
-noise, with the slope of the counts for the counter:
+The record is now a number of frames that counted. The threshold of 300 output electrons is five
+times the read noise of 60. Some electrons are lost, because the gain of a single one is random,
+exponential with a mean of 1000, and stays below 300 in a quarter of all cases,
+$1 - e^{-0.3} = 0.26$. A second electron in a frame adds no second count. It only raises the chance
+that the frame counts, from $e^{-0.3} = 0.74$ to $(1 + 0.3)\,e^{-0.3} = 0.96$. What is left is still
+far better. Compare the light over the noise, with the slope of the counts for the counter:
 
 ```python continuation
 def signal_to_noise(detector, plan):
@@ -134,7 +148,8 @@ print(f"36 frames, each one counted:          {signal_to_noise(counter, plan):.2
 assert signal_to_noise(counter, plan) > signal_to_noise(camera, once)
 ```
 
-No detector can beat $\sqrt 5 = 2.24$ for five electrons.
+The three lines print 0.41, 1.66 and 1.95. No detector can beat $\sqrt 5 = 2.24$ for five
+electrons.
 
 How long should a frame of a counter be? A short one holds mostly clock-induced charge, and a long
 one two electrons that count once. `best_frame_time_s` finds the length between the two for a rate
@@ -144,6 +159,8 @@ of light, here that of our pixel:
 best_s = float(counter.best_frame_time_s(5.0 / 3600.0))
 print(f"best frame: {best_s:.0f} s")
 ```
+
+It prints 36 s, shorter than the frames of 100 s given to the counter above.
 
 ## Change a number
 
@@ -157,15 +174,26 @@ noisier = eqx.tree_at(lambda c: c.hardware.read_noise_e_rms, camera, jnp.array(3
 assert noisier.variance(light, plan)[0, 0] > camera.variance(light, plan)[0, 0]
 ```
 
+A copy is not checked when it is made. A value out of range in it raises no error. Instead every
+pixel reads NaN, and `status(light, plan)` of the detector holds `INVALID_SETTING` there. `status`
+gives the reasons why a pixel cannot be predicted, as bits of `hwoutils.status`, and 0 where it can.
+
 ## Which one to take
 
 | Light in a pixel | Take |
 |---|---|
 | many electrons in a frame, such as a bright star | `integration.IntegratingDetector` |
 | far less than one electron in a frame, such as an Earth in a spectrograph | `counting.CountingDetector` |
-| an infrared array that is read many times before each reset | `integration.IntegratingDetector` with `readout=RampReadout(...)` in the chip |
+| an infrared array that is read many times before each reset | `integration.IntegratingDetector` with `readout=RampReadout(n_groups=...)` in a chip without clock-induced charge or excess noise |
 
-Set `full_well_e` to the charge capacity between resets. The detector checks the mean
+`RampReadout` needs `n_groups`, and takes `n_frames_per_group` (1 by default) and `n_drops` (0 by
+default). With it one frame of the plan is one ramp, from its reset to its last read, and
+`n_frames` is the number of ramps. The mean record is then the electrons that the pixel collects
+times `effective_time_fraction` of the readout, which is less than one.
+
+Set `full_well_e` to the electrons a pixel holds between resets, or to the end of its linear
+range if that is known. A pixel that holds more, and every pixel coupled to it, has the status
+`SATURATED`, and `read_out`, `variance` and `draw` give NaN there. The detector checks the mean
 charge per frame, so a random fluctuation above the limit does not change the status.
-For a flagged ramp the check stops at the last group used. Without a capacity the
-detector skips this check.
+For a ramp flagged with `chargedup.readout.FlaggedPlan(frame_time_s, bad, jump)` the
+check stops at the last group used. Without a capacity the detector skips this check.
