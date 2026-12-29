@@ -24,7 +24,7 @@ frame.
 - `chargedup.integration.IntegratingDetector` reads electrons from the light:
   `gather` integrates it over the pixels and applies the flat, `read_out` and
   `variance` give the recorded pixels, `law` the Gaussian law of one read with
-  the covariance of coupled neighbours, and `draw` a sample. Read noise is added
+  the covariance of coupled neighbors, and `draw` a sample. Read noise is added
   after the coupling.
 - `chargedup.counting.CountingDetector` counts frames in which the amplified signal
   plus read noise strictly exceeds the output threshold. Counts require float64, and

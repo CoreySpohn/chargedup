@@ -165,5 +165,7 @@ assert noisier.variance(light, plan)[0, 0] > camera.variance(light, plan)[0, 0]
 | far less than one electron in a frame, such as an Earth in a spectrograph | `counting.CountingDetector` |
 | an infrared array that is read many times before each reset | `integration.IntegratingDetector` with `readout=RampReadout(...)` in the chip |
 
-A pixel holds only so many electrons. State it as `full_well_e` in the chip, and a pixel that gets
-more says so in its status. Without it no pixel ever fills up.
+Set `full_well_e` to the charge capacity between resets. The detector checks the mean
+charge per frame, so a random fluctuation above the limit does not change the status.
+For a flagged ramp the check stops at the last group used. Without a capacity the
+detector skips this check.
