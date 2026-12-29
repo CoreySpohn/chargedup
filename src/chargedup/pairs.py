@@ -3,6 +3,8 @@
 import numpy as np
 from scipy.optimize import minimize
 
+_FIT_TOL = 1e-10  # tol: algorithm, change in the mean of -2 log likelihood
+
 
 def fit_pair_variance(diff_e, good, read_e2, shot_e2, row_e2):
     """Fit a shot multiplier and an extra variance to Gaussian ramp differences.
@@ -81,8 +83,8 @@ def fit_pair_variance(diff_e, good, read_e2, shot_e2, row_e2):
         return value / count, gradient / count
 
     result = minimize(
-        objective, [1.0, 1.0], jac=True, bounds=[(0, None)] * 2, tol=1e-10
-    )  # tol: algorithm, change in mean twice negative log likelihood
+        objective, [1.0, 1.0], jac=True, bounds=[(0, None)] * 2, tol=_FIT_TOL
+    )
     if not result.success:
         raise ValueError(f"pair variance fit failed: {result.message}")
     fitted = result.x * [1.0, scale]
