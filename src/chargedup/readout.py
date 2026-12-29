@@ -177,8 +177,9 @@ class RampReadout(AbstractReadout):
     An integration starts with a reset, followed by
     ``n_groups`` groups, each the average of ``n_frames_per_group`` consecutive
     frames, with ``n_drops`` skipped frames between groups. The count of
-    electrons reported is the slope of the equally weighted straight-line fit to
-    the group means (free intercept) times the effective integration time
+    electrons reported is the slope of a straight-line fit to the group means
+    (free intercept), equally weighted unless ``shot_to_read_variance_ratio`` is
+    positive, times the effective integration time
     ``(n_groups - 1) * (n_frames_per_group + n_drops)`` frames, summed over the
     integrations of the plan.
 
@@ -186,7 +187,8 @@ class RampReadout(AbstractReadout):
     the duration of the ramp (``(n_groups - 1) * (n_frames_per_group + n_drops) +
     n_frames_per_group`` detector frames after the reset) and ``n_frames`` is the
     number of integrations, which add independently. The detector frame time is
-    the ramp duration over that count.
+    ``frame_time_s / frames_per_ramp``, the ramp duration over the number of
+    detector frames in one ramp.
 
     Per integration, with ``t`` the detector frame time, ``r`` the rate in
     electron/s (photocharge plus dark) and ``M`` the effective integration time
@@ -205,7 +207,7 @@ class RampReadout(AbstractReadout):
 
     for photon noise (Rauscher et al. 2007, PASP 119, 768, with the erratum in PASP 122,
     1254) and ``12 read**2 / (m n (n**2 - 1) t_g**2)`` for read noise (also Robberto
-    2009, JWST-STScI-001721), which the tests check.
+    2009, JWST-STScI-001721).
 
     The law is exact for the model it states: Poisson photo and dark charge, read
     noise independent per read. It omits 1/f noise, nonlinearity and cosmic-ray jumps.

@@ -14,9 +14,9 @@ from optixstuff import Image, Measure, PixelGrid, require_band_limit
 DIFFUSION_MARGIN_WIDTHS = 5.0
 """Diffusion widths of real field a fine image must hold beyond the target grid.
 
-The edge test (a bright source at the crop edge) converges flux to 1e-5 and
-centroid to 1e-4 pixel at four widths; five widths give 3e-11 and 5e-10, so the
-margin keeps one width of slack."""
+For a bright source at the crop edge, four widths give the flux to 1e-5 and the
+centroid to 1e-4 pixel; five widths give 3e-11 and 5e-10, so the margin keeps
+one width of slack."""
 
 
 class ChargeResponse(eqx.Module):
@@ -25,7 +25,7 @@ class ChargeResponse(eqx.Module):
     The response is defined in pixel-index coordinates, so it is separable on a
     sheared sky grid. The multiplier acts on the density of a band-limited
     field; it has unit DC and is real and even, so it moves no flux and no
-    centroid. A measured intra-pixel map is not part of the first version.
+    centroid. A measured intra-pixel map is not modelled.
 
     Attributes:
         diffusion_sigma_um: Gaussian charge-diffusion width in micrometres, a fit

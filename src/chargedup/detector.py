@@ -54,17 +54,24 @@ class DetectorHardware(eqx.Module):
         survival_fraction: Fraction of photons surviving the detector window.
         dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
         clock_induced_charge_e_per_pixel_frame: Spurious electrons per pixel per frame.
-        read_noise_e_rms: Read noise in electrons rms per pixel per frame.
+        read_noise_e_rms: Read noise in electrons rms per pixel per frame. For
+            ``IntegratingDetector`` these are collected electrons, and for
+            ``CountingDetector`` output electrons of the register.
         excess_noise_factor_sq: Gain variance multiplier, at least one.
-        read_time_s: Seconds spent reading a frame.
-        overlaps_read: Whether collection continues during the read.
+            ``CountingDetector`` and ``RampReadout`` require one.
+        read_time_s: Seconds spent reading a frame. Only
+            ``CountingDetector.best_frame_time_s`` uses it. The dark charge takes the
+            live time of the plan, and the caller schedules the reads.
+        overlaps_read: Whether collection continues during the read. Only
+            ``CountingDetector.best_frame_time_s`` uses it.
         response: Pixel box and diffusion, or None for an ideal pixel.
         pixel_pitch_um: Static physical pixel pitch ``(x, y)`` in micrometres,
             required with a response; it sets the diffusion width per axis.
         ipc: Inter-pixel coupling, or None.
         flat: Positive per-pixel gain map on the native grid, mean one over the
             construction-time ``flat_support``, or None for a unit flat.
-        gain_e_per_dn: Electrons per data count, a positive scalar leaf.
+        gain_e_per_dn: Electrons per data count, a positive scalar leaf. The
+            detectors here report electrons and do not apply it.
         readout: Law of the integrated charge and read noise.
         full_well_e: Electrons that a pixel holds from one reset to the next, a scalar
             or a map, or None for a pixel that never fills up. The status of a fuller
@@ -124,9 +131,13 @@ class DetectorHardware(eqx.Module):
             survival_fraction: Fraction of photons surviving the window.
             dark_current_e_per_pixel_s: Dark current, electron per pixel per second.
             clock_induced_charge_e_per_pixel_frame: CIC, electron per pixel per frame.
-            read_noise_e_rms: Read noise, electron rms per pixel per frame.
+            read_noise_e_rms: Read noise, electron rms per pixel per frame: collected
+                electrons for ``IntegratingDetector``, output electrons of the register
+                for ``CountingDetector``.
             excess_noise_factor_sq: Variance multiplier F2 of the gain: 1 without one,
-                and 2 for an ideal register that multiplies electrons.
+                and 2 for an ideal register that multiplies electrons, read by
+                ``IntegratingDetector`` with the read noise in collected electrons.
+                ``CountingDetector`` and ``RampReadout`` require 1.
             read_time_s: Seconds spent reading a frame.
             overlaps_read: Whether collection continues during the read.
             response: Pixel box and diffusion, or None.
@@ -199,7 +210,7 @@ class DetectorHardware(eqx.Module):
                 raise ValueError("pixel_pitch_um must be finite and positive")
         if self.gain_e_per_dn.shape != ():
             raise ValueError(
-                "gain_e_per_dn must be a scalar: a gain per amplifier has no model yet"
+                "gain_e_per_dn must be a scalar"
             )
         require_range("gain_e_per_dn", self.gain_e_per_dn, 0.0, open_low=True)
         if self.full_well_e is not None:

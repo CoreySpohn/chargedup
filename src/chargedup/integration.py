@@ -1,9 +1,9 @@
 """From sampled light to electrons in a coadd.
 
-Apply quantum yield at the wavelength nodes and integrate over wavelength
-and time before reading the charge. All moments here are in electrons or
-electrons squared. Conversion to data counts divides the mean by the gain
-in electrons per count and the variance by its square.
+The caller applies the quantum yield at the wavelength nodes and integrates
+over wavelength and time before the detector reads the charge. All moments here
+are in electrons or electrons squared. Conversion to data counts divides the
+mean by the gain in electrons per count and the variance by its square.
 """
 
 import math
